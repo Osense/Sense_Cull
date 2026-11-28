@@ -1,0 +1,83 @@
+//! 설정과 "아직 적용 안 한 표시"를 앱 데이터 폴더에 저장한다(원본 폴더에는 아무것도 안 씀).
+
+use crate::model::Marks;
+use serde::{Deserialize, Serialize};
+use std::collections::HashMap;
+use std::path::PathBuf;
+
+#[derive(Serialize, Deserialize, Clone)]
+#[serde(default)]
+pub struct Config {
+    pub favorites: Vec<Option<PathBuf>>,
+    pub last_folder: Option<PathBuf>,
+    pub recursive: bool,
+    pub rename_rule: String,
+    pub use_rule: bool,
+    pub verify_copy: bool,
+    pub write_xmp: bool,
+    pub auto_advance: bool,
+}
+
+impl Default for Config {
+    fn default() -> Self {
+        Self {
+            favorites: vec![None; 9],
+            last_folder: None,
+            recursive: false,
+            rename_rule: "{촬영일}_{폴더명}_{번호}".into(),
+            use_rule: false,
+            verify_copy: true,
+            write_xmp: true,
+            auto_advance: false,
+        }
+    }
+}
+
+pub struct Store {
+    dirs: Option<directories::ProjectDirs>,
+}
+
+impl Store {
+    pub fn new() -> Self {
+        Self { dirs: directories::ProjectDirs::from("", "Osense", "SenseCull") }
+    }
+    fn file(&self, name: &str) -> Option<PathBuf> {
+        let d = self.dirs.as_ref()?.config_dir().to_path_buf();
+        std::fs::create_dir_all(&d).ok()?;
+        Some(d.join(name))
+    }
+    pub fn cache_dir(&self) -> Option<PathBuf> {
+        let d = self.dirs.as_ref()?.cache_dir().join("thumbs");
+        std::fs::create_dir_all(&d).ok()?;
+        Some(d)
+    }
+    pub fn load_config(&self) -> Config {
+        let mut c: Config = self
+            .file("config.json")
+            .and_then(|f| std::fs::read(f).ok())
+            .and_then(|b| serde_json::from_slice(&b).ok())
+            .unwrap_or_default();
+        c.favorites.resize(9, None);
+        c
+    }
+    pub fn save_config(&self, c: &Config) {
+        if let Some(f) = self.file("config.json") {
+            let _ = std::fs::write(f, serde_json::to_vec_pretty(c).unwrap_or_default());
+        }
+    }
+    /// 경로 → 표시. 적용 전에 앱을 꺼도 표시가 남는다.
+    pub fn load_pending(&self) -> HashMap<String, Marks> {
+        self.file("pending.json")
+            .and_then(|f| std::fs::read(f).ok())
+            .and_then(|b| serde_json::from_slice(&b).ok())
+            .unwrap_or_default()
+    }
+    pub fn save_pending(&self, p: &HashMap<String, Marks>) {
+        if let Some(f) = self.file("pending.json") {
+            let tmp = f.with_extension("tmp");
+            if std::fs::write(&tmp, serde_json::to_vec(p).unwrap_or_default()).is_ok() {
+                let _ = std::fs::rename(tmp, f);
+            }
+        }
+    }
+}
