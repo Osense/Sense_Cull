@@ -169,6 +169,8 @@ pub struct Progress {
     pub finished: bool,
     /// (항목 번호, 새 경로) — 이동/이름 변경된 항목
     pub moved: Vec<(usize, PathBuf)>,
+    /// (항목 번호, 사본 경로) — 복사된 항목
+    pub copied: Vec<(usize, PathBuf)>,
     /// 성공적으로 끝난 항목(표시 초기화용)
     pub ok_items: HashSet<usize>,
     pub xmp_ok: Vec<usize>,
@@ -229,6 +231,8 @@ pub fn execute(plan: Plan, items: Vec<MediaItem>, verify: bool, prog: Arc<Mutex<
                     let mut p = prog.lock().unwrap();
                     if op.kind != OpKind::Copy {
                         p.moved.push((op.item, op.dest.clone()));
+                    } else {
+                        p.copied.push((op.item, op.dest.clone()));
                     }
                     p.ok_items.insert(op.item);
                     p.log.push(format!("[완료] {} → {}", op.kind.label(), op.dest.display()));

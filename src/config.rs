@@ -23,6 +23,8 @@ pub struct Config {
     pub look_on: bool,
     pub adjust_on: bool,
     pub adjust: crate::grade::Adjust,
+    /// 적용할 때 프리미어·다빈치용 XML 도 만들기
+    pub xml_on_apply: bool,
 }
 
 impl Default for Config {
@@ -42,6 +44,7 @@ impl Default for Config {
             look_on: true,
             adjust_on: true,
             adjust: Default::default(),
+            xml_on_apply: false,
         }
     }
 }
