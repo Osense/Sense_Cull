@@ -76,6 +76,16 @@ pub struct App {
     probes: HashMap<PathBuf, Result<VideoInfo, String>>,
     probe_req: HashSet<PathBuf>,
     vs: VideoState,
+    player: crate::audio::Player,
+    waves: HashMap<PathBuf, Result<crate::audio::Peaks, String>>,
+    wave_req: HashSet<PathBuf>,
+    /// 모니터링 LUT·보정
+    luts: crate::grade::Library,
+    grader: crate::grade::Renderer,
+    grade_active: bool,
+    grade_dirty: bool,
+    grade_err: Option<String>,
+    show_grade: bool,
 
     undo: Vec<Vec<(usize, Marks)>>,
     pending: HashMap<String, Marks>,
@@ -103,6 +113,7 @@ impl App {
         let cfg = store.load_config();
         let loader = Loader::new(cc.egui_ctx.clone(), store.cache_dir());
         let pending = store.load_pending();
+        let luts = crate::grade::Library::new(store.lut_dir());
         let mut app = Self {
             ffmpeg_ok: video::available(),
             store,
@@ -123,6 +134,15 @@ impl App {
             probes: HashMap::new(),
             probe_req: HashSet::new(),
             vs: VideoState::default(),
+            player: crate::audio::Player::new(),
+            waves: HashMap::new(),
+            wave_req: HashSet::new(),
+            luts,
+            grader: Default::default(),
+            grade_active: false,
+            grade_dirty: true,
+            grade_err: None,
+            show_grade: false,
             undo: vec![],
             pending,
             pending_dirty: None,
@@ -224,11 +244,16 @@ impl App {
         self.scroll_strip = true;
         self.rename_for = None;
         self.vs = VideoState::default();
+        self.player.stop();
         let Some(i) = self.cur_item() else { return };
         let it = &self.items[i];
         if it.kind.is_video() {
-            self.vs.path = it.path.clone();
-            self.ensure_probe(it.path.clone(), true);
+            let path = it.path.clone();
+            self.vs.path = path.clone();
+            self.ensure_probe(path.clone(), true);
+            if video::BUILTIN && !self.waves.contains_key(&path) && self.wave_req.insert(path.clone()) {
+                self.loader.back(Job::Waveform { path }, true);
+            }
         }
         // 이웃 사진 미리 읽기(앞뒤 2장)
         for d in [1isize, -1, 2] {
@@ -345,6 +370,10 @@ impl App {
                         }
                     }
                 }
+                Done::Waveform { path, peaks } => {
+                    self.wave_req.remove(&path);
+                    self.waves.insert(path, peaks);
+                }
                 Done::Probe { path, info } => {
                     self.probe_req.remove(&path);
                     self.probes.insert(path, info);
@@ -457,6 +486,14 @@ impl App {
                 Key::K => self.vs.shuttle = 0.0,
                 Key::L => self.shuttle(1.0),
                 Key::Space => self.vs.shuttle = if self.vs.shuttle == 0.0 { 1.0 } else { 0.0 },
+                Key::T if modifiers.is_none() => self.toggle_grade(0),
+                Key::Y if modifiers.is_none() => self.toggle_grade(1),
+                Key::B if modifiers.is_none() => self.toggle_grade(2),
+                Key::M if modifiers.is_none() => {
+                    let m = !self.player.muted();
+                    self.player.set_muted(m);
+                    self.status = if m { "음소거".into() } else { "소리 켬".into() };
+                }
                 Key::Comma | Key::Period => {
                     let step = if mods.shift { 1.0 } else { self.cur_info().map(|i| i.frame_dur()).unwrap_or(1.0 / 30.0) };
                     self.vs.shuttle = 0.0;
@@ -465,6 +502,159 @@ impl App {
                 }
                 _ => {}
             }
+        }
+    }
+
+    // ───────────────────────── 모니터링 LUT·보정 ─────────────────────────
+
+    /// 0 = 테크니컬 LUT, 1 = 룩 LUT, 2 = 보정
+    fn toggle_grade(&mut self, which: usize) {
+        let (v, name) = match which {
+            0 => (&mut self.cfg.tech_on, "테크니컬 LUT"),
+            1 => (&mut self.cfg.look_on, "룩 LUT"),
+            _ => (&mut self.cfg.adjust_on, "보정"),
+        };
+        *v = !*v;
+        self.status = format!("{name} {} (화면에만 적용)", if *v { "켬" } else { "끔" });
+        self.grade_dirty = true;
+    }
+
+    /// 설정이 바뀌면 세 단계를 하나의 LUT 로 다시 굽는다
+    fn rebake(&mut self) {
+        if !self.grade_dirty {
+            return;
+        }
+        self.grade_dirty = false;
+        self.grade_err = None;
+        let mut pick = |on: bool, name: &Option<String>| -> Option<std::sync::Arc<crate::grade::Lut>> {
+            let n = name.as_ref().filter(|_| on)?;
+            match self.luts.get(n) {
+                Ok(l) => Some(l),
+                Err(e) => {
+                    self.grade_err = Some(format!("{n}: {e}"));
+                    None
+                }
+            }
+        };
+        let tech = pick(self.cfg.tech_on, &self.cfg.tech_lut);
+        let look = pick(self.cfg.look_on, &self.cfg.look_lut);
+        let adj = self.cfg.adjust_on.then_some(&self.cfg.adjust);
+        match crate::grade::bake(tech.as_deref(), adj, look.as_deref()) {
+            Some(b) => {
+                self.grader.set_lut(b);
+                self.grade_active = true;
+            }
+            None => self.grade_active = false,
+        }
+    }
+
+    /// 지금 화면에 걸린 단계 이름(영상 위에 표시)
+    fn grade_label(&self) -> Option<String> {
+        if !self.grade_active {
+            return None;
+        }
+        let mut v = vec![];
+        if let Some(n) = self.cfg.tech_lut.as_ref().filter(|_| self.cfg.tech_on) {
+            v.push(n.clone());
+        }
+        if self.cfg.adjust_on && !self.cfg.adjust.is_identity() {
+            v.push("보정".into());
+        }
+        if let Some(n) = self.cfg.look_lut.as_ref().filter(|_| self.cfg.look_on) {
+            v.push(n.clone());
+        }
+        Some(format!("모니터링: {}", v.join(" → ")))
+    }
+
+    fn grade_window(&mut self, ctx: &egui::Context) {
+        let mut open = self.show_grade;
+        let mut dirty = false;
+        egui::Window::new("LUT · 보정 (모니터링)").open(&mut open).resizable(false).default_width(340.0).show(ctx, |ui| {
+            ui.colored_label(ACCENT, "모니터링용입니다. 화면에만 적용되고 원본 파일에는 적용되지 않습니다.");
+            ui.small("순서: 테크니컬 LUT → 보정 → 룩 LUT. 영상에만 적용됩니다.");
+            ui.separator();
+            let names = self.luts.names.clone();
+            let mut lut_row = |ui: &mut egui::Ui, label: &str, key: &str, on: &mut bool, sel: &mut Option<String>| {
+                ui.horizontal(|ui| {
+                    dirty |= ui.checkbox(on, format!("{label} ({key})")).changed();
+                    egui::ComboBox::from_id_salt(label).width(180.0).selected_text(sel.clone().unwrap_or_else(|| "없음".into())).show_ui(ui, |ui| {
+                        dirty |= ui.selectable_value(sel, None, "없음").changed();
+                        for n in &names {
+                            dirty |= ui.selectable_value(sel, Some(n.clone()), n).changed();
+                        }
+                    });
+                });
+            };
+            lut_row(ui, "테크니컬 LUT", "T", &mut self.cfg.tech_on, &mut self.cfg.tech_lut);
+            ui.small("   예: V-Log → Rec.709 (카메라 색공간 변환)");
+            lut_row(ui, "룩 LUT", "Y", &mut self.cfg.look_on, &mut self.cfg.look_lut);
+            ui.small("   색감 LUT (709 입력용)");
+            ui.separator();
+            dirty |= ui.checkbox(&mut self.cfg.adjust_on, "간단 보정 (B)").changed();
+            let a = &mut self.cfg.adjust;
+            egui::Grid::new("adj").num_columns(2).show(ui, |ui| {
+                ui.label("노출");
+                dirty |= ui.add(egui::Slider::new(&mut a.exposure, -3.0..=3.0).step_by(0.1).suffix(" EV")).changed();
+                ui.end_row();
+                ui.label("대비");
+                dirty |= ui.add(egui::Slider::new(&mut a.contrast, -1.0..=1.0).step_by(0.05)).changed();
+                ui.end_row();
+                ui.label("채도");
+                dirty |= ui.add(egui::Slider::new(&mut a.saturation, 0.0..=2.0).step_by(0.05)).changed();
+                ui.end_row();
+                ui.label("색온도");
+                dirty |= ui.add(egui::Slider::new(&mut a.temperature, -1.0..=1.0).step_by(0.05)).on_hover_text("- 차갑게 / + 따뜻하게").changed();
+                ui.end_row();
+            });
+            if ui.button("보정 초기화").clicked() {
+                *a = Default::default();
+                dirty = true;
+            }
+            ui.separator();
+            ui.horizontal(|ui| {
+                ui.strong(format!("LUT 보관함 ({}개)", names.len()));
+                if ui.button("LUT 불러오기 (.cube)").clicked() {
+                    if let Some(files) = rfd::FileDialog::new().add_filter("LUT", &["cube", "CUBE"]).pick_files() {
+                        let (mut ok, mut errs) = (0, vec![]);
+                        for f in files {
+                            match self.luts.import(&f) {
+                                Ok(_) => ok += 1,
+                                Err(e) => errs.push(e),
+                            }
+                        }
+                        self.status = if errs.is_empty() { format!("LUT {ok}개를 보관함에 넣었습니다") } else { format!("LUT {ok}개 추가, 실패: {}", errs.join(" / ")) };
+                        dirty = true;
+                    }
+                }
+            });
+            ui.small("불러온 LUT 는 프로그램 안(설정 폴더)에 복사해 두므로 원래 파일을 지워도 됩니다.");
+            let mut remove = None;
+            egui::ScrollArea::vertical().max_height(140.0).show(ui, |ui| {
+                for n in &names {
+                    ui.horizontal(|ui| {
+                        ui.label(n);
+                        if ui.small_button("삭제").clicked() {
+                            remove = Some(n.clone());
+                        }
+                    });
+                }
+            });
+            if let Some(n) = remove {
+                self.luts.remove(&n);
+                for sel in [&mut self.cfg.tech_lut, &mut self.cfg.look_lut] {
+                    if sel.as_deref() == Some(n.as_str()) {
+                        *sel = None;
+                    }
+                }
+                dirty = true;
+            }
+            if let Some(e) = self.grade_err.as_ref().or(self.grader.error().as_ref()) {
+                ui.colored_label(REJECT, e);
+            }
+        });
+        self.show_grade = open;
+        if dirty {
+            self.grade_dirty = true;
         }
     }
 
@@ -559,6 +749,10 @@ impl App {
                 let btn = egui::Button::new(egui::RichText::new(format!("적용하기 ({n})")).strong()).fill(if n > 0 { Color32::from_rgb(70, 60, 10) } else { Color32::TRANSPARENT });
                 if ui.add_enabled(n > 0, btn).on_hover_text("Ctrl+Enter").clicked() {
                     self.open_apply();
+                }
+                let lut_btn = egui::Button::new("LUT · 보정").fill(if self.grade_active { Color32::from_rgb(30, 55, 75) } else { Color32::TRANSPARENT });
+                if ui.add(lut_btn).on_hover_text("모니터링용 LUT·노출·대비 (원본에는 적용 안 됨)").clicked() {
+                    self.show_grade = !self.show_grade;
                 }
                 if ui.button("단축키").clicked() {
                     self.show_help = !self.show_help;
@@ -973,17 +1167,29 @@ impl App {
 
     fn center_video(&mut self, ui: &mut egui::Ui, it: &MediaItem, ppp: f32) {
         let avail = ui.available_rect_before_wrap();
-        let timeline_h = 54.0;
+        let timeline_h = 104.0;
         let img_rect = Rect::from_min_max(avail.min, Pos2::new(avail.max.x, avail.max.y - timeline_h));
         let tl_rect = Rect::from_min_max(Pos2::new(avail.min.x, avail.max.y - timeline_h), avail.max);
         ui.allocate_rect(avail, Sense::hover());
         let max_w = ((img_rect.width() * ppp) as u32).clamp(320, 1920);
 
-        // 셔틀(JKL) 진행
+        // 소리: 1배속 앞으로 재생일 때만 켠다(드래그·빠른 셔틀·뒤로는 끔)
+        let has_audio = self.cur_info().is_some_and(|i| i.has_audio) && self.player.available();
+        let want_sound = has_audio && self.vs.shuttle == 1.0 && !self.vs.dragging;
+        if want_sound && !self.player.is_playing() {
+            self.player.play(&it.path, self.vs.pos);
+        } else if !want_sound && self.player.is_playing() {
+            self.player.stop();
+        }
+
+        // 셔틀(JKL) 진행. 소리가 나고 있으면 소리 시계에 영상 위치를 맞춘다.
         let now = Instant::now();
         let dt = now.duration_since(self.last_frame).as_secs_f64().min(0.1);
         if self.vs.shuttle != 0.0 {
-            self.vs.pos += self.vs.shuttle * dt;
+            match self.player.clock() {
+                Some(c) if want_sound => self.vs.pos = c,
+                _ => self.vs.pos += self.vs.shuttle * dt,
+            }
             self.clamp_pos();
             if let Some(info) = self.cur_info() {
                 if self.vs.pos <= 0.0 || self.vs.pos >= info.duration - info.frame_dur() * 1.5 {
@@ -1012,9 +1218,10 @@ impl App {
             return;
         };
 
-        // 타임라인
-        let bar = Rect::from_min_max(Pos2::new(tl_rect.left() + 10.0, tl_rect.top() + 10.0), Pos2::new(tl_rect.right() - 10.0, tl_rect.top() + 26.0));
-        let resp = ui.interact(bar.expand2(Vec2::new(0.0, 6.0)), ui.scope_id().with("timeline"), Sense::click_and_drag());
+        // 타임라인: 위에 오디오 파형, 아래에 재생 막대. 둘 다 클릭·드래그로 탐색
+        let wave = Rect::from_min_max(Pos2::new(tl_rect.left() + 10.0, tl_rect.top() + 8.0), Pos2::new(tl_rect.right() - 10.0, tl_rect.top() + 54.0));
+        let bar = Rect::from_min_max(Pos2::new(wave.left(), wave.bottom() + 4.0), Pos2::new(wave.right(), wave.bottom() + 18.0));
+        let resp = ui.interact(wave.union(bar).expand2(Vec2::new(0.0, 4.0)), ui.scope_id().with("timeline"), Sense::click_and_drag());
         let dur = info.duration.max(0.001);
         if let Some(p) = resp.interact_pointer_pos() {
             if resp.dragged() || resp.clicked() || resp.drag_started() {
@@ -1031,24 +1238,34 @@ impl App {
         let keyframe_only = self.vs.dragging || (self.vs.shuttle != 0.0 && !smooth_play);
         self.request_frame(keyframe_only, max_w);
 
-        if let Some(t) = &self.vs.tex {
-            painter.image(t.id(), fit(t.size_vec2(), img_rect), Rect::from_min_max(Pos2::ZERO, Pos2::new(1.0, 1.0)), Color32::WHITE);
-        } else if let Some(t) = self.thumbs.get(&it.path) {
-            painter.image(t.id(), fit(t.size_vec2(), img_rect), Rect::from_min_max(Pos2::ZERO, Pos2::new(1.0, 1.0)), Color32::WHITE);
+        let shown_tex = self.vs.tex.as_ref().or_else(|| self.thumbs.get(&it.path));
+        if let Some(t) = shown_tex {
+            let r = fit(t.size_vec2(), img_rect);
+            if self.grade_active && self.grader.error().is_none() {
+                self.grader.paint(&painter, t.id(), r);
+            } else {
+                painter.image(t.id(), r, Rect::from_min_max(Pos2::ZERO, Pos2::new(1.0, 1.0)), Color32::WHITE);
+            }
+            if let Some(l) = self.grade_label() {
+                painter.text(r.left_bottom() + Vec2::new(8.0, -8.0), egui::Align2::LEFT_BOTTOM, l, egui::FontId::proportional(12.0), Color32::from_rgb(140, 200, 255));
+            }
         }
         if let Some(e) = &self.vs.err {
             painter.text(img_rect.center_bottom() - Vec2::new(0.0, 20.0), egui::Align2::CENTER_CENTER, e, egui::FontId::proportional(13.0), REJECT);
         }
         self.overlay_marks(ui, img_rect, it);
 
+        self.draw_wave(&painter, wave, &it.path, info.has_audio);
         painter.rect_filled(bar, 3.0, Color32::from_gray(45));
         let x = bar.left() + (self.vs.pos / dur) as f32 * bar.width();
+        painter.line_segment([Pos2::new(x, wave.top()), Pos2::new(x, wave.bottom())], Stroke::new(1.0, ACCENT));
         painter.rect_filled(Rect::from_min_max(bar.min, Pos2::new(x, bar.max.y)), 3.0, Color32::from_gray(80));
         painter.line_segment([Pos2::new(x, bar.top() - 4.0), Pos2::new(x, bar.bottom() + 4.0)], Stroke::new(2.0, ACCENT));
         if resp.hovered() {
             if let Some(h) = resp.hover_pos() {
                 let ht = (((h.x - bar.left()) / bar.width()).clamp(0.0, 1.0) as f64) * dur;
-                painter.text(Pos2::new(h.x, bar.top() - 2.0), egui::Align2::CENTER_BOTTOM, fmt_time(ht), egui::FontId::monospace(11.0), Color32::WHITE);
+                painter.line_segment([Pos2::new(h.x, wave.top()), Pos2::new(h.x, bar.bottom())], Stroke::new(1.0, Color32::from_white_alpha(60)));
+                painter.text(Pos2::new(h.x, wave.top() + 1.0), egui::Align2::CENTER_TOP, fmt_time(ht), egui::FontId::monospace(11.0), Color32::WHITE);
             }
         }
         let shown = if self.vs.tex.is_some() {
@@ -1056,7 +1273,12 @@ impl App {
         } else {
             "…".into()
         };
-        let speed = if self.vs.shuttle != 0.0 { format!("   ▶ {:+}x", self.vs.shuttle) } else { String::new() };
+        let mut speed = if self.vs.shuttle != 0.0 { format!("   ▶ {:+}x", self.vs.shuttle) } else { String::new() };
+        if self.player.muted() {
+            speed.push_str("   음소거(M)");
+        } else if info.has_audio && self.player.error.is_some() {
+            speed.push_str("   소리 장치 없음");
+        }
         painter.text(
             Pos2::new(bar.left(), bar.bottom() + 6.0),
             egui::Align2::LEFT_TOP,
@@ -1064,7 +1286,42 @@ impl App {
             egui::FontId::monospace(12.0),
             Color32::WHITE,
         );
-        painter.text(Pos2::new(bar.right(), bar.bottom() + 6.0), egui::Align2::RIGHT_TOP, format!("화면: {shown}   J K L · , . (Shift=1초)"), egui::FontId::proportional(11.0), Color32::GRAY);
+        painter.text(Pos2::new(bar.right(), bar.bottom() + 6.0), egui::Align2::RIGHT_TOP, format!("화면: {shown}   J K L · , . (Shift=1초) · M 음소거"), egui::FontId::proportional(11.0), Color32::GRAY);
+    }
+
+    /// 오디오 파형(구간별 최소/최대). 가장 큰 소리를 높이 꽉 차게 맞춘다.
+    fn draw_wave(&self, painter: &egui::Painter, rect: Rect, path: &Path, has_audio: bool) {
+        painter.rect_filled(rect, 3.0, Color32::from_gray(24));
+        let msg = |m: &str| {
+            painter.text(rect.center(), egui::Align2::CENTER_CENTER, m, egui::FontId::proportional(11.0), Color32::from_gray(110));
+        };
+        if !has_audio {
+            return msg("오디오 없음");
+        }
+        let peaks = match self.waves.get(path) {
+            Some(Ok(p)) if !p.is_empty() => p,
+            Some(Ok(_)) => return,
+            Some(Err(e)) => return msg(e),
+            None => return msg("파형 읽는 중…"),
+        };
+        let maxabs = peaks.iter().map(|(lo, hi)| lo.abs().max(hi.abs())).fold(0.0f32, f32::max).max(1e-4);
+        let mid = rect.center().y;
+        let half = rect.height() * 0.48;
+        let cols = rect.width().max(1.0) as usize;
+        let color = Color32::from_rgb(110, 170, 140);
+        painter.line_segment([Pos2::new(rect.left(), mid), Pos2::new(rect.right(), mid)], Stroke::new(1.0, Color32::from_gray(50)));
+        for c in 0..cols {
+            let a = c * peaks.len() / cols;
+            let b = ((c + 1) * peaks.len() / cols).max(a + 1).min(peaks.len());
+            let (mut lo, mut hi) = (0f32, 0f32);
+            for &(l, h) in &peaks[a..b] {
+                lo = lo.min(l);
+                hi = hi.max(h);
+            }
+            let x = rect.left() + c as f32 + 0.5;
+            let (y0, y1) = (mid - hi / maxabs * half, mid - lo / maxabs * half);
+            painter.line_segment([Pos2::new(x, y0), Pos2::new(x, y1.max(y0 + 1.0))], Stroke::new(1.0, color));
+        }
     }
 
     fn overlay_marks(&self, ui: &egui::Ui, rect: Rect, it: &MediaItem) {
@@ -1274,7 +1531,9 @@ impl App {
                     ("Ctrl+클릭 / Shift+클릭", "여러 개 선택 → 한꺼번에 적용"),
                     ("Ctrl+A / Esc", "전체 선택 / 선택 해제"),
                     ("J K L", "뒤로 / 정지 / 앞으로 (반복하면 2배씩, 2배 이상은 키프레임만)"),
-                    ("Space", "재생/정지 (1배속)"),
+                    ("Space", "재생/정지 (1배속, 소리 포함)"),
+                    ("M", "음소거 켜기/끄기"),
+                    ("T / Y / B", "테크니컬 LUT / 룩 LUT / 보정 켜기·끄기 (화면에만)"),
                     (", .", "한 프레임 이동 (Shift = 1초)"),
                     ("타임라인 드래그", "빠른 탐색(키프레임) → 놓으면 정확한 프레임"),
                     ("Ctrl+Enter", "적용하기 화면"),
@@ -1294,6 +1553,7 @@ impl eframe::App for App {
         let ctx = ui.ctx().clone();
         self.pump(&ctx);
         self.keys(&ctx);
+        self.rebake();
 
         egui::Panel::top("top").show(ui, |ui| self.top_bar(ui));
         egui::Panel::bottom("status").show(ui, |ui| {
@@ -1314,6 +1574,10 @@ impl eframe::App for App {
             egui::CentralPanel::default().show(ui, |ui| self.apply_screen(ui));
         }
         self.help_window(&ctx);
+        self.grade_window(&ctx);
+        if self.grade_dirty {
+            ctx.request_repaint();
+        }
 
         if let Some(t) = self.pending_dirty {
             if t.elapsed().as_secs() >= 2 {
@@ -1325,7 +1589,10 @@ impl eframe::App for App {
         self.last_frame = Instant::now();
     }
 
-    fn on_exit(&mut self, _gl: Option<&eframe::glow::Context>) {
+    fn on_exit(&mut self, gl: Option<&eframe::glow::Context>) {
+        if let Some(gl) = gl {
+            self.grader.destroy(gl);
+        }
         self.pending_dirty = Some(Instant::now());
         self.flush_pending();
         self.store.save_config(&self.cfg);

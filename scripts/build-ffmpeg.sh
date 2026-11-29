@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# 쎈스컬에 넣을 ffmpeg 라이브러리(libavformat/libavcodec/libswscale/libavutil) 정적 빌드.
+# 쎈스컬에 넣을 ffmpeg 라이브러리(libavformat/libavcodec/libswscale/libswresample/libavutil) 정적 빌드.
 # 프로그램(exe) 안에 직접 링크해서, 디코더를 열어 둔 채 빠르게 탐색한다.
 # - 디코더·디멀티플렉서는 전부 켬(웬만한 영상 형식 지원: H.264/H.265/ProRes/DNxHD/AV1/VP9/MPEG-2/XAVC/AVCHD/MXF/MKV …)
 # - 인코더·먹서·네트워크·장치는 끔(프레임 뽑기에 필요 없음) → 크기 절약
@@ -26,7 +26,7 @@ git clone --depth 1 -b "$VERSION" https://github.com/FFmpeg/FFmpeg.git "$SRC"
 
 COMMON=(
   --prefix="$OUT" --enable-static --disable-shared --disable-debug --disable-doc --disable-programs
-  --disable-avdevice --disable-avfilter --disable-swresample --disable-postproc
+  --disable-avdevice --disable-avfilter --disable-postproc
   # autodetect 를 끄면 멀티스레드도 꺼지므로 아래 case 에서 스레드를 직접 켠다(4K 디코딩 속도에 중요)
   --disable-network --disable-devices --disable-hwaccels --disable-autodetect
   --disable-encoders --disable-muxers --disable-filters

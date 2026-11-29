@@ -15,6 +15,7 @@ struct ScInfo {
     profile: [c_char; 64],
     pix_fmt: [c_char; 32],
     creation_time: [c_char; 64],
+    has_audio: i32,
 }
 
 #[repr(C)]
@@ -59,6 +60,7 @@ impl Decoder {
             profile: cstr(&info.profile),
             bit_rate: info.bit_rate.max(0) as u64,
             creation_time: Some(cstr(&info.creation_time)).filter(|s| !s.is_empty()),
+            has_audio: info.has_audio != 0,
         };
         Ok(Self { d, info })
     }
@@ -79,5 +81,55 @@ impl Decoder {
 impl Drop for Decoder {
     fn drop(&mut self) {
         unsafe { sc_close(self.d) }
+    }
+}
+
+#[repr(C)]
+struct ScAudio {
+    _p: [u8; 0],
+}
+
+extern "C" {
+    fn sc_audio_open(path: *const c_char, out_rate: c_int, out_ch: c_int, duration: *mut f64, err: *mut c_char, errlen: c_int) -> *mut ScAudio;
+    fn sc_audio_seek(a: *mut ScAudio, t: f64) -> c_int;
+    fn sc_audio_read(a: *mut ScAudio, out: *mut f32, max_frames: c_int) -> c_int;
+    fn sc_audio_close(a: *mut ScAudio);
+}
+
+/// 오디오 디코더: 원하는 샘플레이트·채널의 f32 로 변환해 준다.
+pub struct AudioDecoder {
+    a: *mut ScAudio,
+    pub channels: usize,
+    pub duration: f64,
+}
+
+unsafe impl Send for AudioDecoder {}
+
+impl AudioDecoder {
+    /// 오디오가 없으면 Err("오디오 없음")
+    pub fn open(p: &Path, rate: u32, channels: usize) -> Result<Self, String> {
+        let cpath = CString::new(p.to_string_lossy().as_bytes()).map_err(|_| "경로에 NUL 문자")?;
+        let mut err = [0 as c_char; 256];
+        let mut duration = 0.0;
+        let a = unsafe { sc_audio_open(cpath.as_ptr(), rate as c_int, channels as c_int, &mut duration, err.as_mut_ptr(), err.len() as c_int) };
+        if a.is_null() {
+            return Err(cstr(&err));
+        }
+        Ok(Self { a, channels, duration })
+    }
+    pub fn seek(&mut self, t: f64) {
+        unsafe { sc_audio_seek(self.a, t) };
+    }
+    /// buf 에 채운 프레임 수(0 = 끝)
+    pub fn read(&mut self, buf: &mut [f32]) -> usize {
+        let max = (buf.len() / self.channels) as c_int;
+        let n = unsafe { sc_audio_read(self.a, buf.as_mut_ptr(), max) };
+        n.max(0) as usize
+    }
+}
+
+impl Drop for AudioDecoder {
+    fn drop(&mut self) {
+        unsafe { sc_audio_close(self.a) }
     }
 }

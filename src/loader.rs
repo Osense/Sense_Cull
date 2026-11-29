@@ -16,6 +16,7 @@ pub enum Job {
     Thumb { path: PathBuf, kind: Kind },
     Preview { path: PathBuf, kind: Kind, max_side: u32 },
     Probe { path: PathBuf },
+    Waveform { path: PathBuf },
     Frame { path: PathBuf, t: f64, keyframe_only: bool, w: u32, h: u32, seq: u64 },
 }
 
@@ -29,6 +30,7 @@ pub enum Done {
     Thumb { path: PathBuf, img: Result<Img, String> },
     Preview { path: PathBuf, max_side: u32, img: Result<Img, String> },
     Probe { path: PathBuf, info: Result<video::VideoInfo, String> },
+    Waveform { path: PathBuf, peaks: Result<crate::audio::Peaks, String> },
     Frame { path: PathBuf, t: f64, keyframe_only: bool, seq: u64, img: Result<Img, String> },
 }
 
@@ -141,6 +143,10 @@ fn run(job: Job, cache: Option<&Path>) -> Done {
             let info = video::probe(&path);
             Done::Probe { path, info }
         }
+        Job::Waveform { path } => {
+            let peaks = waveform_cached(&path, cache);
+            Done::Waveform { path, peaks }
+        }
         Job::Frame { path, t, keyframe_only, w, h, seq } => {
             match video::grab(&path, t, keyframe_only, w, h) {
                 Ok((rgb, got)) => Done::Frame { path, t: got, keyframe_only, seq, img: Ok(Img { w: w as usize, h: h as usize, rgb }) },
@@ -150,16 +156,41 @@ fn run(job: Job, cache: Option<&Path>) -> Done {
     }
 }
 
+/// 캐시 파일 이름: 경로 + 크기 + 수정 시각 해시
+fn cache_key(path: &Path, cache: Option<&Path>, ext: &str) -> Option<PathBuf> {
+    let c = cache?;
+    let md = std::fs::metadata(path).ok()?;
+    let mut h = std::collections::hash_map::DefaultHasher::new();
+    path.hash(&mut h);
+    md.len().hash(&mut h);
+    md.modified().ok().hash(&mut h);
+    Some(c.join(format!("{:016x}.{ext}", h.finish())))
+}
+
+/// 파형 + 디스크 캐시
+fn waveform_cached(path: &Path, cache: Option<&Path>) -> Result<crate::audio::Peaks, String> {
+    let key = cache_key(path, cache, "wave");
+    if let Some(bytes) = key.as_ref().and_then(|k| std::fs::read(k).ok()) {
+        if bytes.len() == crate::audio::WAVE_BINS * 8 {
+            let f = |i: usize| f32::from_le_bytes(bytes[i..i + 4].try_into().unwrap());
+            return Ok((0..crate::audio::WAVE_BINS).map(|i| (f(i * 8), f(i * 8 + 4))).collect());
+        }
+    }
+    let peaks = crate::audio::waveform(path)?;
+    if let Some(k) = &key {
+        let mut b = Vec::with_capacity(peaks.len() * 8);
+        for (lo, hi) in &peaks {
+            b.extend_from_slice(&lo.to_le_bytes());
+            b.extend_from_slice(&hi.to_le_bytes());
+        }
+        let _ = std::fs::write(k, b);
+    }
+    Ok(peaks)
+}
+
 /// 썸네일 + 디스크 캐시(작은 JPEG). 두 번째 열 때는 거의 즉시 뜬다.
 fn thumb(path: &Path, kind: Kind, cache: Option<&Path>) -> Result<Img, String> {
-    let key = cache.and_then(|c| {
-        let md = std::fs::metadata(path).ok()?;
-        let mut h = std::collections::hash_map::DefaultHasher::new();
-        path.hash(&mut h);
-        md.len().hash(&mut h);
-        md.modified().ok().hash(&mut h);
-        Some(c.join(format!("{:016x}.jpg", h.finish())))
-    });
+    let key = cache_key(path, cache, "jpg");
     if let Some(k) = &key {
         if let Ok(img) = image::open(k) {
             return Ok(to_img(img));

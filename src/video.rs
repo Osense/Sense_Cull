@@ -26,6 +26,7 @@ pub struct VideoInfo {
     pub profile: String,
     pub bit_rate: u64,
     pub creation_time: Option<String>,
+    pub has_audio: bool,
 }
 
 impl VideoInfo {
@@ -214,6 +215,7 @@ mod external {
             profile: s.profile.clone().unwrap_or_default(),
             bit_rate: f.and_then(|f| f.bit_rate.as_deref()).and_then(|d| d.parse().ok()).unwrap_or(0),
             creation_time: f.and_then(|f| f.tags.get("creation_time").cloned()),
+                has_audio: false,
         })
     }
 
