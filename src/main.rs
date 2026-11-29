@@ -15,6 +15,7 @@ mod photo;
 mod scan;
 mod export;
 mod import;
+mod keymap;
 mod meta;
 mod scrub;
 mod theme;
