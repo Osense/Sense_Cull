@@ -39,8 +39,8 @@ impl Lut {
             let nums = |it: std::str::SplitWhitespace| -> Vec<f32> { it.filter_map(|v| v.parse().ok()).collect() };
             match key {
                 "TITLE" => {}
-                "LUT_3D_SIZE" => n3 = it.next().and_then(|v| v.parse().ok()).ok_or("LUT_3D_SIZE 값 오류")?,
-                "LUT_1D_SIZE" => n1 = it.next().and_then(|v| v.parse().ok()).ok_or("LUT_1D_SIZE 값 오류")?,
+                "LUT_3D_SIZE" => n3 = it.next().and_then(|v| v.parse().ok()).ok_or(crate::i18n::tr("LUT_3D_SIZE 값 오류", "Bad LUT_3D_SIZE"))?,
+                "LUT_1D_SIZE" => n1 = it.next().and_then(|v| v.parse().ok()).ok_or(crate::i18n::tr("LUT_1D_SIZE 값 오류", "Bad LUT_1D_SIZE"))?,
                 "DOMAIN_MIN" => {
                     let v = nums(it);
                     if v.len() == 3 {
@@ -56,7 +56,7 @@ impl Lut {
                 k if k.parse::<f32>().is_ok() => {
                     let v: Vec<f32> = l.split_whitespace().filter_map(|v| v.parse().ok()).collect();
                     if v.len() != 3 {
-                        return Err(format!("숫자 줄 형식 오류: {l}"));
+                        return Err(t!("숫자 줄 형식 오류: {l}", "Bad data line: {l}"));
                     }
                     data.push([v[0], v[1], v[2]]);
                 }
@@ -66,10 +66,10 @@ impl Lut {
         let (n, is_3d, need) = match (n3, n1) {
             (n, _) if n >= 2 => (n, true, n * n * n),
             (_, n) if n >= 2 => (n, false, n),
-            _ => return Err("LUT_3D_SIZE / LUT_1D_SIZE 가 없습니다".into()),
+            _ => return Err(crate::i18n::tr("LUT_3D_SIZE / LUT_1D_SIZE 가 없습니다", "LUT_3D_SIZE / LUT_1D_SIZE missing").into()),
         };
         if n > 256 || data.len() < need {
-            return Err(format!("데이터 개수가 맞지 않습니다({} / {need})", data.len()));
+            return Err(t!("데이터 개수가 맞지 않습니다({} / {need})", "Wrong number of entries ({} / {need})", data.len()));
         }
         data.truncate(need);
         Ok(Lut { n, is_3d, data, min, max })
@@ -227,7 +227,7 @@ impl Library {
     pub fn import(&mut self, src: &Path) -> Result<String, String> {
         let text = std::fs::read_to_string(src).map_err(|e| format!("{}: {e}", src.display()))?;
         Lut::parse(&text).map_err(|e| format!("{}: {e}", src.display()))?;
-        let dir = self.dir.as_ref().ok_or("저장 폴더 없음")?;
+        let dir = self.dir.as_ref().ok_or(crate::i18n::tr("저장 폴더 없음", "No storage folder"))?;
         let name = src.file_stem().map(|s| s.to_string_lossy().into_owned()).unwrap_or_else(|| "lut".into());
         std::fs::write(dir.join(format!("{name}.cube")), text).map_err(|e| e.to_string())?;
         self.refresh();
@@ -244,7 +244,7 @@ impl Library {
         self.cache
             .entry(name.to_string())
             .or_insert_with(|| {
-                let p = dir.ok_or("저장 폴더 없음")?.join(format!("{name}.cube"));
+                let p = dir.ok_or(crate::i18n::tr("저장 폴더 없음", "No storage folder"))?.join(format!("{name}.cube"));
                 let t = std::fs::read_to_string(&p).map_err(|e| e.to_string())?;
                 Lut::parse(&t).map(Arc::new)
             })
@@ -333,7 +333,7 @@ impl Gl {
     unsafe fn init(&mut self, gl: &glow::Context) -> Result<(), String> {
         let ver = egui_glow::ShaderVersion::get(gl);
         if !ver.is_new_shader_interface() {
-            return Err(format!("그래픽 드라이버가 오래되어 LUT 를 쓸 수 없습니다({ver:?})"));
+            return Err(t!("그래픽 드라이버가 오래되어 LUT 를 쓸 수 없어요({ver:?})", "The graphics driver is too old for LUTs ({ver:?})"));
         }
         let head = format!("{}{}", ver.version_declaration(), if ver.is_embedded() { "precision highp float;\nprecision highp sampler3D;\n" } else { "" });
         unsafe {
@@ -344,14 +344,14 @@ impl Gl {
                 gl.shader_source(sh, &format!("{head}{src}"));
                 gl.compile_shader(sh);
                 if !gl.get_shader_compile_status(sh) {
-                    return Err(format!("셰이더 오류: {}", gl.get_shader_info_log(sh)));
+                    return Err(t!("셰이더 오류: {}", "Shader error: {}", gl.get_shader_info_log(sh)));
                 }
                 gl.attach_shader(program, sh);
                 shaders.push(sh);
             }
             gl.link_program(program);
             if !gl.get_program_link_status(program) {
-                return Err(format!("셰이더 연결 오류: {}", gl.get_program_info_log(program)));
+                return Err(t!("셰이더 연결 오류: {}", "Shader link error: {}", gl.get_program_info_log(program)));
             }
             for sh in shaders {
                 gl.detach_shader(program, sh);

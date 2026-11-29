@@ -201,7 +201,7 @@ fn thumb(path: &Path, kind: Kind, cache: Option<&Path>) -> Result<Img, String> {
         let (w, h) = video::out_size(&info, THUMB_SIDE);
         let t = (info.duration * 0.1).min(1.0);
         let (rgb, _) = video::grab_once(path, t, true, w, h).or_else(|_| video::grab_once(path, 0.0, true, w, h))?;
-        image::DynamicImage::ImageRgb8(image::RgbImage::from_raw(w, h, rgb).ok_or("크기 불일치")?)
+        image::DynamicImage::ImageRgb8(image::RgbImage::from_raw(w, h, rgb).ok_or(crate::i18n::tr("크기 불일치", "Size mismatch"))?)
     } else {
         photo::load_thumb(path, kind == Kind::Raw, THUMB_SIDE)?
     };

@@ -199,7 +199,7 @@ mod external {
             return Err(String::from_utf8_lossy(&out.stderr).trim().to_string());
         }
         let pr: Probe = serde_json::from_slice(&out.stdout).map_err(|e| e.to_string())?;
-        let s = pr.streams.first().ok_or("영상 스트림 없음")?;
+        let s = pr.streams.first().ok_or(crate::i18n::tr("영상 스트림 없음", "No video stream"))?;
         let f = pr.format.as_ref();
         let mut fps = s.avg_frame_rate.as_deref().map(parse_rate).unwrap_or(0.0);
         if fps <= 0.0 {
@@ -239,7 +239,7 @@ mod external {
         let need = (w * h * 3) as usize;
         if out.stdout.len() < need {
             let err = String::from_utf8_lossy(&out.stderr).trim().to_string();
-            return Err(if err.is_empty() { "프레임 없음(끝 지점?)".into() } else { err });
+            return Err(if err.is_empty() { crate::i18n::tr("프레임 없음(끝 지점?)", "No frame (end of file?)").into() } else { err });
         }
         let mut v = out.stdout;
         v.truncate(need);

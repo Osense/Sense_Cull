@@ -10,6 +10,12 @@ fn main() {
     println!("cargo:rerun-if-env-changed=SENSE_CULL_FFMPEG_DIR");
     println!("cargo:rerun-if-changed=native/scdec.c");
     println!("cargo:rustc-check-cfg=cfg(sc_libav)");
+    println!("cargo:rerun-if-changed=assets/sense-cull.ico");
+
+    // 윈도우 exe 아이콘
+    if std::env::var("CARGO_CFG_TARGET_OS").as_deref() == Ok("windows") {
+        embed_resource::compile("assets/sense-cull.rc", embed_resource::NONE).manifest_optional().unwrap();
+    }
 
     let Some(dir) = std::env::var_os("SENSE_CULL_FFMPEG_DIR").map(PathBuf::from) else { return };
     let pc_dir = dir.join("lib").join("pkgconfig");

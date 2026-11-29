@@ -27,9 +27,9 @@ impl Kind {
     }
     pub fn label(self) -> &'static str {
         match self {
-            Kind::Photo => "사진",
+            Kind::Photo => crate::i18n::tr("사진", "Photo"),
             Kind::Raw => "RAW",
-            Kind::Video => "영상",
+            Kind::Video => crate::i18n::tr("영상", "Video"),
         }
     }
 }

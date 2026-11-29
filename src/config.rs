@@ -25,6 +25,12 @@ pub struct Config {
     pub adjust: crate::grade::Adjust,
     /// 적용할 때 프리미어·다빈치용 XML 도 만들기
     pub xml_on_apply: bool,
+    /// 화면 언어 "ko" / "en". 비어 있으면 운영체제 언어를 따른다.
+    pub lang: String,
+    /// 처음 실행 안내를 봤는지
+    pub seen_welcome: bool,
+    /// XML: 구간 없는 채택 클립은 통째로
+    pub xml_whole: bool,
 }
 
 impl Default for Config {
@@ -45,6 +51,9 @@ impl Default for Config {
             adjust_on: true,
             adjust: Default::default(),
             xml_on_apply: false,
+            lang: String::new(),
+            seen_welcome: false,
+            xml_whole: true,
         }
     }
 }

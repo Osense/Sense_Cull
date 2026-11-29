@@ -1,6 +1,8 @@
 // 릴리스 빌드에서 콘솔 창 숨기기
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
+#[macro_use]
+mod i18n;
 mod app;
 mod apply;
 mod audio;
@@ -11,6 +13,7 @@ mod loader;
 mod model;
 mod photo;
 mod scan;
+mod theme;
 #[cfg(sc_libav)]
 mod libav;
 mod video;
@@ -25,7 +28,7 @@ fn main() -> eframe::Result {
         return Ok(());
     }
     let opts = eframe::NativeOptions {
-        viewport: eframe::egui::ViewportBuilder::default().with_title("쎈스컬 Sense Cull").with_inner_size([1440.0, 900.0]).with_min_inner_size([900.0, 600.0]),
+        viewport: eframe::egui::ViewportBuilder::default().with_title("쎈스컬 Sense Cull").with_inner_size([1440.0, 900.0]).with_min_inner_size([900.0, 600.0]).with_icon(std::sync::Arc::new(eframe::icon_data::from_png_bytes(include_bytes!("../assets/icon-256.png")).unwrap_or_default())),
         ..Default::default()
     };
     eframe::run_native("Sense Cull", opts, Box::new(|cc| Ok(Box::new(app::App::new(cc)))))
