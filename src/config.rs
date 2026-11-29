@@ -16,6 +16,13 @@ pub struct Config {
     pub verify_copy: bool,
     pub write_xmp: bool,
     pub auto_advance: bool,
+    /// 모니터링 LUT·보정(화면에만 적용)
+    pub tech_lut: Option<String>,
+    pub look_lut: Option<String>,
+    pub tech_on: bool,
+    pub look_on: bool,
+    pub adjust_on: bool,
+    pub adjust: crate::grade::Adjust,
 }
 
 impl Default for Config {
@@ -29,6 +36,12 @@ impl Default for Config {
             verify_copy: true,
             write_xmp: true,
             auto_advance: false,
+            tech_lut: None,
+            look_lut: None,
+            tech_on: true,
+            look_on: true,
+            adjust_on: true,
+            adjust: Default::default(),
         }
     }
 }
@@ -45,6 +58,12 @@ impl Store {
         let d = self.dirs.as_ref()?.config_dir().to_path_buf();
         std::fs::create_dir_all(&d).ok()?;
         Some(d.join(name))
+    }
+    /// 불러온 LUT(.cube)를 보관하는 폴더
+    pub fn lut_dir(&self) -> Option<PathBuf> {
+        let d = self.dirs.as_ref()?.config_dir().join("luts");
+        std::fs::create_dir_all(&d).ok()?;
+        Some(d)
     }
     pub fn cache_dir(&self) -> Option<PathBuf> {
         let d = self.dirs.as_ref()?.cache_dir().join("thumbs");

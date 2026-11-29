@@ -22,13 +22,13 @@ fn main() {
         .env("PKG_CONFIG_LIBDIR", &pc_dir)
         .env("PKG_CONFIG_PATH", &pc_dir)
         .env("PKG_CONFIG_ALLOW_SYSTEM_LIBS", "1")
-        .args(["--static", "--libs", "libavformat", "libavcodec", "libswscale", "libavutil"])
+        .args(["--static", "--libs", "libavformat", "libavcodec", "libswscale", "libswresample", "libavutil"])
         .output()
         .expect("pkg-config 실행 실패");
     assert!(out.status.success(), "pkg-config 실패: {}", String::from_utf8_lossy(&out.stderr));
     let flags = String::from_utf8(out.stdout).unwrap();
     println!("cargo:rustc-link-search=native={}", dir.join("lib").display());
-    let ours = ["avformat", "avcodec", "swscale", "avutil", "dav1d"];
+    let ours = ["avformat", "avcodec", "swscale", "swresample", "avutil", "dav1d"];
     let mut it = flags.split_whitespace();
     while let Some(f) = it.next() {
         if let Some(p) = f.strip_prefix("-L") {

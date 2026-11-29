@@ -32,6 +32,7 @@ typedef struct ScInfo {
     char profile[64];
     char pix_fmt[32];
     char creation_time[64];
+    int32_t has_audio;
 } ScInfo;
 
 typedef struct ScDec {
@@ -120,6 +121,7 @@ ScDec *sc_open(const char *path, int threads, ScInfo *info, char *err, int errle
         const AVDictionaryEntry *e = av_dict_get(d->fmt->metadata, "creation_time", NULL, 0);
         if (!e) e = av_dict_get(d->st->metadata, "creation_time", NULL, 0);
         copy_str(info->creation_time, sizeof info->creation_time, e ? e->value : NULL);
+        info->has_audio = av_find_best_stream(d->fmt, AVMEDIA_TYPE_AUDIO, -1, -1, NULL, 0) >= 0;
     }
     return d;
 fail:
@@ -215,4 +217,162 @@ int sc_frame(ScDec *d, double t, int keyframe_only, int out_w, int out_h, uint8_
     }
     av_frame_free(&keep);
     return ret;
+}
+
+// ───────────────────────── 오디오 ─────────────────────────
+// 재생과 파형용. 원하는 샘플레이트/채널(f32 interleaved)로 변환해서 돌려준다.
+
+#include <libswresample/swresample.h>
+
+typedef struct ScAudio {
+    AVFormatContext *fmt;
+    AVCodecContext *cc;
+    AVStream *st;
+    int si;
+    AVPacket *pkt;
+    AVFrame *frame;
+    SwrContext *swr;
+    int out_rate, out_ch;
+    float *pend;         // 변환됐지만 아직 안 넘긴 샘플
+    int pend_frames, pend_pos, pend_cap;
+    int64_t skip_frames; // seek 후 목표 시각 전까지 버릴 출력 프레임 수
+    double seek_t;
+    int need_skip_calc;
+    int eof;
+} ScAudio;
+
+void sc_audio_close(ScAudio *a) {
+    if (!a) return;
+    swr_free(&a->swr);
+    av_frame_free(&a->frame);
+    av_packet_free(&a->pkt);
+    avcodec_free_context(&a->cc);
+    avformat_close_input(&a->fmt);
+    av_free(a->pend);
+    av_free(a);
+}
+
+// 오디오 스트림이 없으면 NULL (err = "오디오 없음")
+ScAudio *sc_audio_open(const char *path, int out_rate, int out_ch, double *duration, char *err, int errlen) {
+    av_log_set_level(AV_LOG_QUIET);
+    ScAudio *a = av_mallocz(sizeof *a);
+    if (!a) return NULL;
+    a->out_rate = out_rate;
+    a->out_ch = out_ch;
+    int r = avformat_open_input(&a->fmt, path, NULL, NULL);
+    if (r < 0) { set_err(err, errlen, "열 수 없음", r); av_free(a); return NULL; }
+    if ((r = avformat_find_stream_info(a->fmt, NULL)) < 0) { set_err(err, errlen, "스트림 정보 없음", r); goto fail; }
+    const AVCodec *codec = NULL;
+    a->si = av_find_best_stream(a->fmt, AVMEDIA_TYPE_AUDIO, -1, -1, &codec, 0);
+    if (a->si < 0 || !codec) { set_err(err, errlen, "오디오 없음", 0); goto fail; }
+    a->st = a->fmt->streams[a->si];
+    // 영상 등 다른 스트림은 읽지 않음(MP4/MOV 는 그 데이터를 건너뛴다)
+    for (unsigned i = 0; i < a->fmt->nb_streams; i++)
+        if ((int)i != a->si) a->fmt->streams[i]->discard = AVDISCARD_ALL;
+    a->cc = avcodec_alloc_context3(codec);
+    avcodec_parameters_to_context(a->cc, a->st->codecpar);
+    a->cc->pkt_timebase = a->st->time_base;
+    if ((r = avcodec_open2(a->cc, codec, NULL)) < 0) { set_err(err, errlen, "오디오 디코더 열기 실패", r); goto fail; }
+    AVChannelLayout out_layout;
+    av_channel_layout_default(&out_layout, out_ch);
+    AVChannelLayout in_layout;
+    if (a->cc->ch_layout.nb_channels > 0) av_channel_layout_copy(&in_layout, &a->cc->ch_layout);
+    else av_channel_layout_default(&in_layout, 2);
+    r = swr_alloc_set_opts2(&a->swr, &out_layout, AV_SAMPLE_FMT_FLT, out_rate, &in_layout, a->cc->sample_fmt,
+                            a->cc->sample_rate, 0, NULL);
+    av_channel_layout_uninit(&in_layout);
+    av_channel_layout_uninit(&out_layout);
+    if (r < 0 || swr_init(a->swr) < 0) { set_err(err, errlen, "오디오 변환 준비 실패", r); goto fail; }
+    a->pkt = av_packet_alloc();
+    a->frame = av_frame_alloc();
+    if (duration) {
+        double d = 0;
+        if (a->st->duration != AV_NOPTS_VALUE) d = a->st->duration * av_q2d(a->st->time_base);
+        else if (a->fmt->duration != AV_NOPTS_VALUE) d = a->fmt->duration / (double)AV_TIME_BASE;
+        *duration = d;
+    }
+    return a;
+fail:
+    sc_audio_close(a);
+    return NULL;
+}
+
+int sc_audio_seek(ScAudio *a, double t) {
+    if (!a) return -1;
+    int64_t start = a->st->start_time != AV_NOPTS_VALUE ? a->st->start_time : 0;
+    int64_t ts = start + (int64_t)(t / av_q2d(a->st->time_base));
+    int r = av_seek_frame(a->fmt, a->si, ts, AVSEEK_FLAG_BACKWARD);
+    avcodec_flush_buffers(a->cc);
+    swr_init(a->swr);  // 내부 지연 버퍼 비우기
+    a->pend_frames = a->pend_pos = 0;
+    a->eof = 0;
+    a->seek_t = t;
+    a->need_skip_calc = 1;
+    a->skip_frames = 0;
+    return r;
+}
+
+// 다음 프레임을 디코딩해 pend 에 채움. 0: 채움, 1: 끝, <0: 오류
+static int audio_fill(ScAudio *a) {
+    for (;;) {
+        int r = avcodec_receive_frame(a->cc, a->frame);
+        if (r == 0) {
+            if (a->need_skip_calc) {
+                int64_t p = a->frame->best_effort_timestamp != AV_NOPTS_VALUE ? a->frame->best_effort_timestamp : a->frame->pts;
+                int64_t start = a->st->start_time != AV_NOPTS_VALUE ? a->st->start_time : 0;
+                if (p != AV_NOPTS_VALUE) {
+                    double ft = (p - start) * av_q2d(a->st->time_base);
+                    double gap = a->seek_t - ft;
+                    a->skip_frames = gap > 0 ? (int64_t)(gap * a->out_rate) : 0;
+                }
+                a->need_skip_calc = 0;
+            }
+            int max_out = swr_get_out_samples(a->swr, a->frame->nb_samples);
+            if (max_out > a->pend_cap) {
+                av_free(a->pend);
+                a->pend_cap = max_out + 1024;
+                a->pend = av_malloc((size_t)a->pend_cap * a->out_ch * sizeof(float));
+                if (!a->pend) return -1;
+            }
+            uint8_t *out[1] = {(uint8_t *)a->pend};
+            int n = swr_convert(a->swr, out, a->pend_cap, (const uint8_t **)a->frame->extended_data, a->frame->nb_samples);
+            av_frame_unref(a->frame);
+            if (n < 0) return n;
+            a->pend_frames = n;
+            a->pend_pos = 0;
+            if (a->skip_frames > 0) {
+                int64_t s = a->skip_frames < n ? a->skip_frames : n;
+                a->pend_pos = (int)s;
+                a->skip_frames -= s;
+            }
+            if (a->pend_pos < a->pend_frames) return 0;
+            continue;
+        }
+        if (r == AVERROR_EOF) return 1;
+        if (r != AVERROR(EAGAIN)) return r;
+        if (a->eof) return 1;
+        r = av_read_frame(a->fmt, a->pkt);
+        if (r < 0) { avcodec_send_packet(a->cc, NULL); a->eof = 1; continue; }
+        if (a->pkt->stream_index == a->si) avcodec_send_packet(a->cc, a->pkt);
+        av_packet_unref(a->pkt);
+    }
+}
+
+// out 에 최대 max_frames 프레임(f32 interleaved) 을 채운다. 반환: 채운 프레임 수, 0 = 끝, <0 = 오류
+int sc_audio_read(ScAudio *a, float *out, int max_frames) {
+    if (!a) return -1;
+    int got = 0;
+    while (got < max_frames) {
+        if (a->pend_pos >= a->pend_frames) {
+            int r = audio_fill(a);
+            if (r == 1) break;
+            if (r < 0) return got > 0 ? got : r;
+        }
+        int n = a->pend_frames - a->pend_pos;
+        if (n > max_frames - got) n = max_frames - got;
+        memcpy(out + (size_t)got * a->out_ch, a->pend + (size_t)a->pend_pos * a->out_ch, (size_t)n * a->out_ch * sizeof(float));
+        a->pend_pos += n;
+        got += n;
+    }
+    return got;
 }

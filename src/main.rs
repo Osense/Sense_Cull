@@ -3,8 +3,10 @@
 
 mod app;
 mod apply;
+mod audio;
 mod config;
 mod fonts;
+mod grade;
 mod loader;
 mod model;
 mod photo;
@@ -64,4 +66,67 @@ fn bench(p: &std::path::Path) {
     }
     let per = s.elapsed().as_secs_f64() / n as f64;
     println!("이어서 한 프레임씩: 평균 {:.0} ms ({:.1} fps), 정확히 1프레임씩 이동 {exact_steps}/{n}", per * 1000.0, 1.0 / per);
+    bench_audio(p, &info, w, h);
 }
+
+/// 소리: 재생용 디코딩 비용, 소리와 같이 돌릴 때 영상 속도, 파형 생성 시간
+#[cfg(sc_libav)]
+fn bench_audio(p: &std::path::Path, info: &video::VideoInfo, w: u32, h: u32) {
+    use std::time::Instant;
+    if !info.has_audio {
+        return println!("오디오: 없음");
+    }
+    let mut a = match libav::AudioDecoder::open(p, 48000, 2) {
+        Ok(a) => a,
+        Err(e) => return eprintln!("오디오 열기 실패: {e}"),
+    };
+    // 10초 분량 소리 디코딩 시간
+    a.seek(info.duration * 0.3);
+    let mut buf = vec![0f32; 2048 * 2];
+    let (mut got, s) = (0usize, Instant::now());
+    while got < 480_000 {
+        let n = a.read(&mut buf);
+        if n == 0 {
+            break;
+        }
+        got += n;
+    }
+    let el = s.elapsed().as_secs_f64();
+    println!("소리 디코딩: {:.1}초 분량에 {:.1} ms (CPU 한 코어의 {:.2}%)", got as f64 / 48000.0, el * 1000.0, el / (got as f64 / 48000.0) * 100.0);
+    // 소리를 실시간 속도로 같이 디코딩하면서 영상 한 프레임씩
+    let stop = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let st = stop.clone();
+    let pp = p.to_path_buf();
+    let th = std::thread::spawn(move || {
+        let mut a = libav::AudioDecoder::open(&pp, 48000, 2).unwrap();
+        let mut buf = vec![0f32; 1024 * 2];
+        while !st.load(std::sync::atomic::Ordering::Relaxed) {
+            if a.read(&mut buf) == 0 {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_secs_f64(1024.0 / 48000.0));
+        }
+    });
+    let n = 60;
+    let t0 = info.duration * 0.5;
+    let _ = video::grab(p, t0, false, w, h);
+    let s = Instant::now();
+    for i in 1..=n {
+        let _ = video::grab(p, t0 + i as f64 * info.frame_dur(), false, w, h);
+    }
+    let per = s.elapsed().as_secs_f64() / n as f64;
+    stop.store(true, std::sync::atomic::Ordering::Relaxed);
+    let _ = th.join();
+    println!("소리 켜고 한 프레임씩: 평균 {:.0} ms ({:.1} fps)", per * 1000.0, 1.0 / per);
+    let s = Instant::now();
+    match audio::waveform(p) {
+        Ok(pk) => {
+            let loud = pk.iter().map(|&(a, b)| b - a).fold(0f32, f32::max);
+            println!("파형 생성: {:.0} ms ({:.0}초 영상, 최대 폭 {loud:.2})", s.elapsed().as_secs_f64() * 1000.0, info.duration)
+        }
+        Err(e) => println!("파형 실패: {e}"),
+    }
+}
+
+#[cfg(not(sc_libav))]
+fn bench_audio(_: &std::path::Path, _: &video::VideoInfo, _: u32, _: u32) {}
