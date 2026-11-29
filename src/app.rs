@@ -104,7 +104,7 @@ impl App {
         let loader = Loader::new(cc.egui_ctx.clone(), store.cache_dir());
         let pending = store.load_pending();
         let mut app = Self {
-            ffmpeg_ok: video::ffmpeg_available(),
+            ffmpeg_ok: video::available(),
             store,
             loader,
             folder: None,
@@ -139,11 +139,7 @@ impl App {
             cfg,
         };
         if !app.ffmpeg_ok {
-            app.status = if video::is_embedded() {
-                "내장 ffmpeg 를 실행하지 못했습니다. 백신 프로그램이 앱 캐시 폴더의 ffmpeg.exe 를 막았는지 확인하세요.".into()
-            } else {
-                "ffmpeg 를 찾지 못했습니다. 영상 미리보기를 쓰려면 ffmpeg.exe·ffprobe.exe 를 프로그램 옆에 두세요.".into()
-            };
+            app.status = "ffmpeg 를 찾지 못했습니다(개발용 빌드). 영상 미리보기를 쓰려면 ffmpeg.exe·ffprobe.exe 를 프로그램 옆에 두세요.".into();
         }
         // 명령줄 인자로 폴더를 받으면 그걸, 아니면 마지막 폴더
         let arg = std::env::args().nth(1).map(PathBuf::from).filter(|p| p.is_dir());
@@ -747,7 +743,7 @@ impl App {
         });
         if let Some(Ok(v)) = self.probes.get(&it.path) {
             if v.codec == "h264" && v.pix_fmt.contains("422") {
-                ui.small("H.264 4:2:2 은 GPU 디코딩이 안 돼 CPU 로 읽습니다. 드래그 중엔 키프레임만 보여줍니다.");
+                ui.small("H.264 4:2:2 는 GPU 디코딩이 안 돼 CPU 로 읽습니다. 드래그 중엔 키프레임만 보여 줍니다.");
             }
         }
         ui.separator();
@@ -1030,8 +1026,10 @@ impl App {
         self.vs.dragging = resp.dragged();
 
         // 프레임 요청: 움직이는 중이면 키프레임, 멈추면 정확한 프레임
-        let moving = self.vs.dragging || self.vs.shuttle != 0.0;
-        self.request_frame(moving, max_w);
+        // ffmpeg 내장 빌드는 1배속 이하 앞으로 재생을 이어서 디코딩(정확한 프레임)으로 보여 준다
+        let smooth_play = video::BUILTIN && self.vs.shuttle > 0.0 && self.vs.shuttle <= 1.0;
+        let keyframe_only = self.vs.dragging || (self.vs.shuttle != 0.0 && !smooth_play);
+        self.request_frame(keyframe_only, max_w);
 
         if let Some(t) = &self.vs.tex {
             painter.image(t.id(), fit(t.size_vec2(), img_rect), Rect::from_min_max(Pos2::ZERO, Pos2::new(1.0, 1.0)), Color32::WHITE);
@@ -1275,8 +1273,8 @@ impl App {
                     ("Ctrl+Z", "되돌리기"),
                     ("Ctrl+클릭 / Shift+클릭", "여러 개 선택 → 한꺼번에 적용"),
                     ("Ctrl+A / Esc", "전체 선택 / 선택 해제"),
-                    ("J K L", "뒤로 / 정지 / 앞으로 (반복하면 2배씩)"),
-                    ("Space", "재생/정지 (1배속, 키프레임 표시)"),
+                    ("J K L", "뒤로 / 정지 / 앞으로 (반복하면 2배씩, 2배 이상은 키프레임만)"),
+                    ("Space", "재생/정지 (1배속)"),
                     (", .", "한 프레임 이동 (Shift = 1초)"),
                     ("타임라인 드래그", "빠른 탐색(키프레임) → 놓으면 정확한 프레임"),
                     ("Ctrl+Enter", "적용하기 화면"),

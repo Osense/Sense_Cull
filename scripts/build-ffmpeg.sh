@@ -1,37 +1,35 @@
 #!/usr/bin/env bash
-# 쎈스컬에 넣을 ffmpeg/ffprobe 빌드.
+# 쎈스컬에 넣을 ffmpeg 라이브러리(libavformat/libavcodec/libswscale/libavutil) 정적 빌드.
+# 프로그램(exe) 안에 직접 링크해서, 디코더를 열어 둔 채 빠르게 탐색한다.
 # - 디코더·디멀티플렉서는 전부 켬(웬만한 영상 형식 지원: H.264/H.265/ProRes/DNxHD/AV1/VP9/MPEG-2/XAVC/AVCHD/MXF/MKV …)
 # - 인코더·먹서·네트워크·장치는 끔(프레임 뽑기에 필요 없음) → 크기 절약
 # - AV1 은 ffmpeg 자체 소프트웨어 디코더가 없어서 dav1d(BSD 라이선스)를 정적으로 붙임
 # - LGPL 구성(GPL 라이브러리 미포함)
 # 필요: git, make, nasm, meson, ninja, pkg-config (windows 는 mingw-w64 추가)
 #
-# 사용법: scripts/build-ffmpeg.sh <windows|native> <출력폴더> [ffmpeg 소스 폴더]
-#   windows: 리눅스에서 mingw-w64 로 교차 빌드 → ffmpeg.exe, ffprobe.exe
+# 사용법: scripts/build-ffmpeg.sh <windows|native> <출력폴더>
+#   windows: 리눅스에서 mingw-w64 로 교차 빌드
 #   native : 지금 OS(맥/리눅스)용
+# 결과: <출력폴더>/include, <출력폴더>/lib(*.a, pkgconfig), FFMPEG-LICENSE.txt
+# 그 다음: SENSE_CULL_FFMPEG_DIR=<출력폴더> cargo build --release
 set -euo pipefail
 
 TARGET=${1:?windows|native}
 OUT=$(mkdir -p "${2:?출력폴더}" && cd "$2" && pwd)
-SRC=${3:-}
 VERSION=n7.1.1
 DAV1D_VERSION=1.5.1
 NPROC=$(getconf _NPROCESSORS_ONLN 2>/dev/null || echo 4)
 WORK=$(mktemp -d)
-DEPS=$WORK/deps
-
-if [ -z "$SRC" ]; then
-  SRC=$WORK/ffmpeg
-  git clone --depth 1 -b "$VERSION" https://github.com/FFmpeg/FFmpeg.git "$SRC"
-fi
+DEPS=$OUT
+SRC=$WORK/ffmpeg
+git clone --depth 1 -b "$VERSION" https://github.com/FFmpeg/FFmpeg.git "$SRC"
 
 COMMON=(
-  --enable-static --disable-shared --disable-debug --disable-doc --disable-ffplay
+  --prefix="$OUT" --enable-static --disable-shared --disable-debug --disable-doc --disable-programs
+  --disable-avdevice --disable-avfilter --disable-swresample --disable-postproc
   # autodetect 를 끄면 멀티스레드도 꺼지므로 아래 case 에서 스레드를 직접 켠다(4K 디코딩 속도에 중요)
   --disable-network --disable-devices --disable-hwaccels --disable-autodetect
-  --disable-encoders --enable-encoder=rawvideo
-  --disable-muxers --enable-muxer=rawvideo,null
-  --disable-filters --enable-filter=scale,format,null,anull,aformat,aresample,copy
+  --disable-encoders --disable-muxers --disable-filters
   --disable-protocols --enable-protocol=file,pipe
   --disable-bsfs --enable-bsf=h264_mp4toannexb,hevc_mp4toannexb,null
 )
@@ -57,17 +55,15 @@ case "$TARGET" in
   windows)
     "$SRC/configure" "${COMMON[@]}" --arch=x86_64 --target-os=mingw32 \
       --cross-prefix=x86_64-w64-mingw32- --extra-ldflags=-static --enable-w32threads
-    EXT=.exe ;;
+ ;;
   native)
     "$SRC/configure" "${COMMON[@]}" --enable-pthreads
-    EXT= ;;
+ ;;
   *) echo "알 수 없는 대상: $TARGET" >&2; exit 1 ;;
 esac
 
-make -j"$NPROC" "ffmpeg$EXT" "ffprobe$EXT"
-for b in ffmpeg ffprobe; do
-  cp "$b$EXT" "$OUT/"
-done
+make -j"$NPROC"
+make install
 # 배포 시 함께 제공해야 하는 라이선스
 {
   echo "This program bundles FFmpeg (https://ffmpeg.org), licensed under the LGPL v2.1 or later,"

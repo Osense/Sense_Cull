@@ -2074,12 +2074,12 @@ checksum = "cd0b0ec5f1c1ca621c432a25813d8d60c88abe6d3e08a3eb9cf37d97a0fe3d73"
 name = "sense_cull"
 version = "0.1.0"
 dependencies = [
+ "cc",
  "chrono",
  "directories",
  "eframe",
  "image",
  "kamadak-exif",
- "miniz_oxide 0.8.9",
  "rfd",
  "serde",
  "serde_json",

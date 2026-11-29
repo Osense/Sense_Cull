@@ -1,7 +1,7 @@
 //! 백그라운드 디코딩. UI 스레드는 절대 디코딩하지 않는다.
 //!
 //! - `front` 슬롯: 지금 보고 있는 미리보기/프레임. **최신 요청만** 남기고 이전 요청은 버린다
-//!   (스크러빙 중에 밀린 요청이 쌓이지 않게). 작업 스레드 2개.
+//!   (스크러빙 중에 밀린 요청이 쌓이지 않게).
 //! - `back` 큐: 썸네일, 영상 정보, 이웃 파일 미리 읽기. 작업 스레드 2개.
 
 use crate::model::Kind;
@@ -48,8 +48,10 @@ impl Loader {
     pub fn new(ctx: eframe::egui::Context, cache_dir: Option<PathBuf>) -> Self {
         let q = Arc::new((Mutex::new(Queues::default()), Condvar::new()));
         let (tx, rx) = std::sync::mpsc::channel();
-        for i in 0..4 {
-            let front = i < 2;
+        // 화면용 스레드: ffmpeg 내장이면 1개(디코더를 열어 두고 이어서 디코딩), 외부 실행이면 2개(실행 지연 겹치기)
+        let n_front = if video::BUILTIN { 1 } else { 2 };
+        for i in 0..n_front + 2 {
+            let front = i < n_front;
             let q = q.clone();
             let tx = tx.clone();
             let ctx = ctx.clone();
@@ -140,8 +142,10 @@ fn run(job: Job, cache: Option<&Path>) -> Done {
             Done::Probe { path, info }
         }
         Job::Frame { path, t, keyframe_only, w, h, seq } => {
-            let img = video::grab(&path, t, keyframe_only, w, h).map(|rgb| Img { w: w as usize, h: h as usize, rgb });
-            Done::Frame { path, t, keyframe_only, seq, img }
+            match video::grab(&path, t, keyframe_only, w, h) {
+                Ok((rgb, got)) => Done::Frame { path, t: got, keyframe_only, seq, img: Ok(Img { w: w as usize, h: h as usize, rgb }) },
+                Err(e) => Done::Frame { path, t, keyframe_only, seq, img: Err(e) },
+            }
         }
     }
 }
@@ -165,7 +169,7 @@ fn thumb(path: &Path, kind: Kind, cache: Option<&Path>) -> Result<Img, String> {
         let info = video::probe(path)?;
         let (w, h) = video::out_size(&info, THUMB_SIDE);
         let t = (info.duration * 0.1).min(1.0);
-        let rgb = video::grab(path, t, true, w, h).or_else(|_| video::grab(path, 0.0, true, w, h))?;
+        let (rgb, _) = video::grab_once(path, t, true, w, h).or_else(|_| video::grab_once(path, 0.0, true, w, h))?;
         image::DynamicImage::ImageRgb8(image::RgbImage::from_raw(w, h, rgb).ok_or("크기 불일치")?)
     } else {
         photo::load_thumb(path, kind == Kind::Raw, THUMB_SIDE)?

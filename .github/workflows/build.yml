@@ -15,7 +15,7 @@ jobs:
       - uses: Swatinem/rust-cache@v2
       - run: cargo test --release
 
-  # 배포용 윈도우 exe: ffmpeg 를 교차 빌드해서 exe 안에 넣는다
+  # 배포용 윈도우 exe: ffmpeg 라이브러리를 교차 빌드해서 exe 안에 정적 링크한다
   package-windows:
     runs-on: ubuntu-latest
     steps:
@@ -29,7 +29,7 @@ jobs:
         uses: actions/cache@v4
         with:
           path: ffmpeg-win
-          key: ffmpeg-win-${{ hashFiles('scripts/build-ffmpeg.sh') }}
+          key: libav-win-${{ hashFiles('scripts/build-ffmpeg.sh') }}
       - if: steps.ffcache.outputs.cache-hit != 'true'
         run: scripts/build-ffmpeg.sh windows ffmpeg-win
       - run: cargo build --release --target x86_64-pc-windows-gnu
@@ -45,7 +45,7 @@ jobs:
           name: sense_cull-windows
           path: dist/
 
-  # 맥: 나중을 위해 ffmpeg 내장 빌드가 깨지지 않는지 확인
+  # 맥: 나중을 위해 ffmpeg 정적 링크 빌드가 깨지지 않는지 확인
   macos:
     runs-on: macos-latest
     steps:
@@ -57,7 +57,7 @@ jobs:
         uses: actions/cache@v4
         with:
           path: ffmpeg-mac
-          key: ffmpeg-mac-${{ runner.arch }}-${{ hashFiles('scripts/build-ffmpeg.sh') }}
+          key: libav-mac-${{ runner.arch }}-${{ hashFiles('scripts/build-ffmpeg.sh') }}
       - if: steps.ffcache.outputs.cache-hit != 'true'
         run: scripts/build-ffmpeg.sh native ffmpeg-mac
       - run: cargo build --release
