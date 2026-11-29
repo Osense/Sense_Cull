@@ -1,0 +1,443 @@
+//! "적용" 단계: 표시해 둔 변경(XMP 기록, 이름 변경, 이동, 복사)을 한꺼번에 실행.
+//! 미리보기 계획을 만들고 → 이름 충돌 경고 → 실행(진행률, 복사 검증).
+
+use crate::model::MediaItem;
+use std::collections::HashSet;
+use std::io::{Read, Write};
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex};
+
+/// 이름 규칙에서 쓸 수 있는 태그
+pub const TAGS: &[(&str, &str)] = &[
+    ("{촬영일}", "20261128"),
+    ("{촬영시간}", "143005"),
+    ("{폴더명}", "상위 폴더 이름"),
+    ("{원본이름}", "P1000123"),
+    ("{별점}", "0~5"),
+    ("{번호}", "001 (순서대로)"),
+    ("{번호:4}", "0001 (자릿수 지정)"),
+    ("{종류}", "사진/RAW/영상"),
+];
+
+pub fn render_rule(rule: &str, it: &MediaItem, seq: usize) -> String {
+    let mut s = rule
+        .replace("{촬영일}", &it.captured.format("%Y%m%d").to_string())
+        .replace("{촬영시간}", &it.captured.format("%H%M%S").to_string())
+        .replace("{폴더명}", &it.folder_name())
+        .replace("{원본이름}", &it.stem())
+        .replace("{별점}", &it.marks.rating.to_string())
+        .replace("{종류}", it.kind.label())
+        .replace("{번호}", &format!("{seq:03}"));
+    // {번호:N}
+    while let Some(i) = s.find("{번호:") {
+        let Some(j) = s[i..].find('}') else { break };
+        let n: usize = s[i + "{번호:".len()..i + j].parse().unwrap_or(3).clamp(1, 8);
+        s.replace_range(i..i + j + 1, &format!("{seq:0n$}"));
+    }
+    sanitize(&s)
+}
+
+/// 윈도우에서 못 쓰는 문자 제거
+pub fn sanitize(s: &str) -> String {
+    let t: String = s.chars().map(|c| if r#"<>:"/\|?*"#.contains(c) || c.is_control() { '_' } else { c }).collect();
+    t.trim().trim_end_matches('.').to_string()
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum OpKind {
+    Rename,
+    Move,
+    Copy,
+}
+
+impl OpKind {
+    pub fn label(self) -> &'static str {
+        match self {
+            OpKind::Rename => "이름 변경",
+            OpKind::Move => "이동",
+            OpKind::Copy => "복사",
+        }
+    }
+}
+
+#[derive(Clone, Debug)]
+pub struct Op {
+    pub item: usize,
+    pub kind: OpKind,
+    pub src: PathBuf,
+    pub dest: PathBuf,
+    pub size: u64,
+    /// 충돌 때문에 이름 뒤에 번호를 붙였으면 그 설명
+    pub warning: Option<String>,
+}
+
+#[derive(Clone, Debug, Default)]
+pub struct Plan {
+    /// 별점/플래그를 사이드카에 기록할 항목
+    pub xmp_writes: Vec<usize>,
+    pub ops: Vec<Op>,
+    pub errors: Vec<String>,
+}
+
+pub struct PlanOptions<'a> {
+    pub rule: Option<&'a str>,
+    pub favorites: &'a [Option<PathBuf>],
+    pub write_xmp: bool,
+}
+
+fn key(p: &Path) -> String {
+    // 윈도우/맥 기본 파일시스템은 대소문자 구분 안 함
+    p.to_string_lossy().to_lowercase()
+}
+
+pub fn build_plan(items: &[MediaItem], opt: &PlanOptions) -> Plan {
+    let mut plan = Plan::default();
+    let mut taken: HashSet<String> = HashSet::new();
+    let mut seq = 0usize;
+
+    for (i, it) in items.iter().enumerate() {
+        let m = &it.marks;
+        if opt.write_xmp && (m.rating != it.saved_marks.rating || m.flag != it.saved_marks.flag) {
+            plan.xmp_writes.push(i);
+        }
+        if !m.has_file_ops() {
+            continue;
+        }
+        let exporting = m.move_to.is_some() || !m.copy_to.is_empty();
+        if exporting {
+            seq += 1;
+        }
+        // 내보낼(이동/복사) 때 이름: 직접 지은 이름 > 규칙 > 원래 이름
+        let stem = match (&m.new_stem, opt.rule) {
+            (Some(s), _) => sanitize(s),
+            (None, Some(rule)) if exporting && !rule.trim().is_empty() => render_rule(rule, it, seq),
+            _ => it.stem(),
+        };
+        // 제자리 이름 변경은 직접 지은 이름일 때만(규칙은 내보내는 사본에만 적용)
+        let local_stem = m.new_stem.as_deref().map(sanitize).unwrap_or_else(|| it.stem());
+        let ext = it.ext();
+        let file_name = |stem: &str| if ext.is_empty() { stem.to_string() } else { format!("{stem}.{ext}") };
+
+        let mut push = |kind: OpKind, dir: &Path, stem: &str, plan: &mut Plan| {
+            let mut dest = dir.join(file_name(stem));
+            let mut warning = None;
+            if key(&dest) != key(&it.path) && (dest.exists() || taken.contains(&key(&dest))) {
+                let orig = dest.file_name().map(|s| s.to_string_lossy().into_owned()).unwrap_or_default();
+                let mut n = 2;
+                loop {
+                    let cand = dir.join(file_name(&format!("{stem}_{n}")));
+                    if !cand.exists() && !taken.contains(&key(&cand)) {
+                        dest = cand;
+                        break;
+                    }
+                    n += 1;
+                }
+                warning = Some(format!("'{orig}' 이(가) 이미 있어 번호를 붙임"));
+            }
+            taken.insert(key(&dest));
+            plan.ops.push(Op { item: i, kind, src: it.path.clone(), dest, size: it.size, warning });
+        };
+
+        for &slot in &m.copy_to {
+            match opt.favorites.get(slot).cloned().flatten() {
+                Some(dir) => push(OpKind::Copy, &dir, &stem, &mut plan),
+                None => plan.errors.push(format!("{}: 즐겨찾기 {}번 폴더가 비어 있음", it.file_name(), slot + 1)),
+            }
+        }
+        match m.move_to {
+            Some(slot) => match opt.favorites.get(slot).cloned().flatten() {
+                Some(dir) => push(OpKind::Move, &dir, &stem, &mut plan),
+                None => plan.errors.push(format!("{}: 즐겨찾기 {}번 폴더가 비어 있음", it.file_name(), slot + 1)),
+            },
+            None if local_stem != it.stem() => {
+                let dir = it.path.parent().unwrap_or(Path::new(".")).to_path_buf();
+                push(OpKind::Rename, &dir, &local_stem, &mut plan)
+            }
+            None => {}
+        }
+    }
+    plan
+}
+
+#[derive(Default)]
+pub struct Progress {
+    pub total_bytes: u64,
+    pub done_bytes: u64,
+    pub current: String,
+    pub log: Vec<String>,
+    pub failures: usize,
+    pub finished: bool,
+    /// (항목 번호, 새 경로) — 이동/이름 변경된 항목
+    pub moved: Vec<(usize, PathBuf)>,
+    /// 성공적으로 끝난 항목(표시 초기화용)
+    pub ok_items: HashSet<usize>,
+    pub xmp_ok: Vec<usize>,
+}
+
+pub fn execute(plan: Plan, items: Vec<MediaItem>, verify: bool, prog: Arc<Mutex<Progress>>, ctx: eframe::egui::Context) {
+    std::thread::spawn(move || {
+        {
+            let mut p = prog.lock().unwrap();
+            p.total_bytes = plan.ops.iter().filter(|o| o.kind == OpKind::Copy || o.kind == OpKind::Move).map(|o| o.size).sum();
+        }
+        let log = |s: String| {
+            prog.lock().unwrap().log.push(s);
+            ctx.request_repaint();
+        };
+
+        // 1) XMP 사이드카 기록(원본 옆에)
+        for &i in &plan.xmp_writes {
+            let it = &items[i];
+            match crate::xmp::write(&it.path, &it.marks) {
+                Ok(()) => prog.lock().unwrap().xmp_ok.push(i),
+                Err(e) => {
+                    prog.lock().unwrap().failures += 1;
+                    log(format!("[실패] XMP 기록 실패 {}: {e}", it.file_name()));
+                }
+            }
+        }
+
+        // 2) 복사 먼저, 그 다음 이동/이름 변경(원본이 사라지기 전에 복사 끝내기)
+        let mut failed_items: HashSet<usize> = HashSet::new();
+        let mut ops = plan.ops.clone();
+        ops.sort_by_key(|o| match o.kind {
+            OpKind::Copy => 0,
+            _ => 1,
+        });
+        for op in ops {
+            if op.kind != OpKind::Copy && failed_items.contains(&op.item) {
+                log(format!("[건너뜀] {} 건너뜀(앞선 복사 실패로 원본 유지)", op.src.display()));
+                continue;
+            }
+            prog.lock().unwrap().current = format!("{} {}", op.kind.label(), op.src.file_name().unwrap_or_default().to_string_lossy());
+            ctx.request_repaint();
+            let res = match op.kind {
+                OpKind::Copy => copy_verified(&op.src, &op.dest, verify, &prog, &ctx),
+                OpKind::Move | OpKind::Rename => move_file(&op.src, &op.dest, verify, &prog, &ctx),
+            };
+            match res {
+                Ok(()) => {
+                    // 사이드카도 같이 따라간다
+                    let sc = crate::xmp::sidecar_path(&op.src);
+                    if sc.is_file() {
+                        let dsc = crate::xmp::sidecar_path(&op.dest);
+                        let r = if op.kind == OpKind::Copy { std::fs::copy(&sc, &dsc).map(|_| ()) } else { std::fs::rename(&sc, &dsc).or_else(|_| std::fs::copy(&sc, &dsc).and_then(|_| std::fs::remove_file(&sc))) };
+                        if let Err(e) = r {
+                            log(format!("[경고] 사이드카 처리 실패 {}: {e}", sc.display()));
+                        }
+                    }
+                    let mut p = prog.lock().unwrap();
+                    if op.kind != OpKind::Copy {
+                        p.moved.push((op.item, op.dest.clone()));
+                    }
+                    p.ok_items.insert(op.item);
+                    p.log.push(format!("[완료] {} → {}", op.kind.label(), op.dest.display()));
+                }
+                Err(e) => {
+                    failed_items.insert(op.item);
+                    let mut p = prog.lock().unwrap();
+                    p.failures += 1;
+                    p.log.push(format!("[실패] {} {}: {e}", op.kind.label(), op.src.display()));
+                }
+            }
+            ctx.request_repaint();
+        }
+        // 실패한 항목은 표시를 남겨 다시 시도할 수 있게
+        {
+            let mut p = prog.lock().unwrap();
+            for f in failed_items {
+                p.ok_items.remove(&f);
+            }
+            p.finished = true;
+            p.current.clear();
+        }
+        ctx.request_repaint();
+    });
+}
+
+/// FNV-1a 64 (외부 의존성 없이 빠른 검증용 해시)
+#[derive(Clone, Copy)]
+struct Fnv(u64);
+impl Fnv {
+    fn new() -> Self {
+        Fnv(0xcbf29ce484222325)
+    }
+    fn update(&mut self, b: &[u8]) {
+        let mut h = self.0;
+        for &x in b {
+            h ^= x as u64;
+            h = h.wrapping_mul(0x100000001b3);
+        }
+        self.0 = h;
+    }
+}
+
+fn hash_file(p: &Path) -> std::io::Result<u64> {
+    let mut f = std::fs::File::open(p)?;
+    let mut buf = vec![0u8; 4 << 20];
+    let mut h = Fnv::new();
+    loop {
+        let n = f.read(&mut buf)?;
+        if n == 0 {
+            break;
+        }
+        h.update(&buf[..n]);
+    }
+    Ok(h.0)
+}
+
+fn copy_verified(src: &Path, dest: &Path, verify: bool, prog: &Arc<Mutex<Progress>>, ctx: &eframe::egui::Context) -> Result<(), String> {
+    if dest.exists() {
+        return Err("대상 파일이 이미 있음".into());
+    }
+    if let Some(d) = dest.parent() {
+        std::fs::create_dir_all(d).map_err(|e| e.to_string())?;
+    }
+    // 중간에 끊겨도 반쪽 파일이 남지 않게 임시 이름으로 받고 마지막에 바꾼다
+    let tmp = dest.with_extension(format!("{}.sc-part", dest.extension().unwrap_or_default().to_string_lossy()));
+    let r = (|| -> Result<(), String> {
+        let mut fi = std::fs::File::open(src).map_err(|e| e.to_string())?;
+        let mut fo = std::fs::File::create(&tmp).map_err(|e| e.to_string())?;
+        let mut buf = vec![0u8; 4 << 20];
+        let mut h = Fnv::new();
+        let mut last = std::time::Instant::now();
+        loop {
+            let n = fi.read(&mut buf).map_err(|e| e.to_string())?;
+            if n == 0 {
+                break;
+            }
+            if verify {
+                h.update(&buf[..n]);
+            }
+            fo.write_all(&buf[..n]).map_err(|e| e.to_string())?;
+            prog.lock().unwrap().done_bytes += n as u64;
+            if last.elapsed().as_millis() > 100 {
+                ctx.request_repaint();
+                last = std::time::Instant::now();
+            }
+        }
+        fo.sync_all().map_err(|e| e.to_string())?;
+        drop(fo);
+        let (ls, ld) = (std::fs::metadata(src).map_err(|e| e.to_string())?.len(), std::fs::metadata(&tmp).map_err(|e| e.to_string())?.len());
+        if ls != ld {
+            return Err(format!("크기 불일치 {ls} ≠ {ld}"));
+        }
+        if verify && hash_file(&tmp).map_err(|e| e.to_string())? != h.0 {
+            return Err("검증 실패: 복사본 내용이 원본과 다름".into());
+        }
+        if let Ok(t) = std::fs::metadata(src).and_then(|m| m.modified()) {
+            let _ = std::fs::File::options().write(true).open(&tmp).and_then(|f| f.set_modified(t));
+        }
+        std::fs::rename(&tmp, dest).map_err(|e| e.to_string())
+    })();
+    if r.is_err() {
+        let _ = std::fs::remove_file(&tmp);
+    }
+    r
+}
+
+fn move_file(src: &Path, dest: &Path, verify: bool, prog: &Arc<Mutex<Progress>>, ctx: &eframe::egui::Context) -> Result<(), String> {
+    if dest.exists() && dest.to_string_lossy().to_lowercase() != src.to_string_lossy().to_lowercase() {
+        return Err("대상 파일이 이미 있음".into());
+    }
+    if let Some(d) = dest.parent() {
+        std::fs::create_dir_all(d).map_err(|e| e.to_string())?;
+    }
+    let size = std::fs::metadata(src).map(|m| m.len()).unwrap_or(0);
+    match std::fs::rename(src, dest) {
+        Ok(()) => {
+            prog.lock().unwrap().done_bytes += size;
+            Ok(())
+        }
+        Err(_) => {
+            // 다른 드라이브: 복사 + 검증 후 원본 삭제
+            copy_verified(src, dest, verify, prog, ctx)?;
+            std::fs::remove_file(src).map_err(|e| format!("복사는 됐지만 원본 삭제 실패: {e}"))
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::model::{Kind, Marks};
+
+    fn item(p: &str) -> MediaItem {
+        MediaItem {
+            path: PathBuf::from(p),
+            kind: Kind::Video,
+            size: 10,
+            captured: chrono::NaiveDate::from_ymd_opt(2026, 11, 28).unwrap().and_hms_opt(14, 30, 5).unwrap(),
+            captured_from_exif: true,
+            marks: Marks::default(),
+            saved_marks: Marks::default(),
+        }
+    }
+
+    #[test]
+    fn rule() {
+        let mut it = item("/a/여행/P100.MP4");
+        it.marks.rating = 4;
+        assert_eq!(render_rule("{촬영일}_{폴더명}_{별점}_{번호}", &it, 7), "20261128_여행_4_007");
+        assert_eq!(render_rule("{원본이름}-{번호:2}", &it, 3), "P100-03");
+    }
+
+    #[test]
+    fn plan_conflicts() {
+        let favs = vec![Some(PathBuf::from("/nonexistent_out")), None];
+        let mut a = item("/x/A.MP4");
+        a.marks.copy_to = vec![0];
+        let mut b = item("/y/A.MP4");
+        b.marks.copy_to = vec![0];
+        let mut c = item("/y/C.MP4");
+        c.marks.move_to = Some(1);
+        let plan = build_plan(&[a, b, c], &PlanOptions { rule: None, favorites: &favs, write_xmp: true });
+        assert_eq!(plan.ops.len(), 2);
+        assert!(plan.ops[1].warning.is_some());
+        assert!(plan.ops[1].dest.ends_with("A_2.MP4"));
+        assert_eq!(plan.errors.len(), 1);
+    }
+
+    #[test]
+    fn rule_only_renames_exported_copy() {
+        let favs = vec![Some(PathBuf::from("/nonexistent_out"))];
+        let mut a = item("/x/여행/A.MP4");
+        a.marks.copy_to = vec![0];
+        let plan = build_plan(&[a], &PlanOptions { rule: Some("{폴더명}_{번호}"), favorites: &favs, write_xmp: false });
+        assert_eq!(plan.ops.len(), 1);
+        assert_eq!(plan.ops[0].kind, OpKind::Copy);
+        assert!(plan.ops[0].dest.ends_with("여행_001.MP4"));
+    }
+
+    #[test]
+    fn copy_and_move_real_files() {
+        let base = std::env::temp_dir().join(format!("sc_apply_{}", std::process::id()));
+        let (src, out) = (base.join("src"), base.join("out"));
+        std::fs::create_dir_all(&src).unwrap();
+        std::fs::write(src.join("A.MP4"), vec![7u8; 100_000]).unwrap();
+        let mut a = item(src.join("A.MP4").to_str().unwrap());
+        a.size = 100_000;
+        a.marks.copy_to = vec![0];
+        a.marks.new_stem = Some("새이름".into());
+        a.marks.rating = 5;
+        let favs = vec![Some(out.clone())];
+        let items = vec![a];
+        let plan = build_plan(&items, &PlanOptions { rule: None, favorites: &favs, write_xmp: true });
+        assert_eq!(plan.ops.len(), 2); // 복사 + 제자리 이름 변경
+        let prog = Arc::new(Mutex::new(Progress::default()));
+        execute(plan, items, true, prog.clone(), eframe::egui::Context::default());
+        for _ in 0..200 {
+            if prog.lock().unwrap().finished {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        let p = prog.lock().unwrap();
+        assert!(p.finished && p.failures == 0, "{:?}", p.log);
+        assert!(out.join("새이름.MP4").is_file());
+        assert!(out.join("새이름.xmp").is_file());
+        assert!(src.join("새이름.MP4").is_file());
+        assert!(!src.join("A.MP4").exists());
+        std::fs::remove_dir_all(&base).ok();
+    }
+}

@@ -1,0 +1,85 @@
+name: build
+
+on:
+  push:
+    branches: [main]
+    tags: ["v*"]
+  pull_request:
+  workflow_dispatch:
+
+jobs:
+  test-windows:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - run: cargo test --release
+
+  # 배포용 윈도우 exe: ffmpeg 라이브러리를 교차 빌드해서 exe 안에 정적 링크한다
+  package-windows:
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v4
+      - run: sudo apt-get update && sudo apt-get install -y mingw-w64 nasm meson ninja-build pkg-config
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: x86_64-pc-windows-gnu
+      - uses: Swatinem/rust-cache@v2
+      - id: ffcache
+        uses: actions/cache@v4
+        with:
+          path: ffmpeg-win
+          key: libav-win-${{ hashFiles('scripts/build-ffmpeg.sh') }}
+      - if: steps.ffcache.outputs.cache-hit != 'true'
+        run: scripts/build-ffmpeg.sh windows ffmpeg-win
+      - run: cargo build --release --target x86_64-pc-windows-gnu
+        env:
+          SENSE_CULL_FFMPEG_DIR: ${{ github.workspace }}/ffmpeg-win
+      - run: |
+          mkdir dist
+          cp target/x86_64-pc-windows-gnu/release/sense_cull.exe dist/
+          cp ffmpeg-win/FFMPEG-LICENSE.txt dist/
+          ls -la dist
+      - uses: actions/upload-artifact@v4
+        with:
+          name: sense_cull-windows
+          path: dist/
+      # 다운로드용 GitHub Releases 올리기
+      #  - v 로 시작하는 태그(예: v0.2.0) → 그 이름의 정식 릴리스
+      #  - main 에 푸시 → "latest" 미리보기 릴리스를 최신 빌드로 갈아 끼움
+      - if: github.event_name == 'push'
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          if [[ "$GITHUB_REF" == refs/tags/v* ]]; then
+            TAG="${GITHUB_REF_NAME}"
+            gh release view "$TAG" >/dev/null 2>&1 || gh release create "$TAG" --title "쎈스컬 $TAG" --generate-notes
+          else
+            TAG=latest
+            git tag -f "$TAG" "$GITHUB_SHA" && git push -f origin "refs/tags/$TAG"
+            gh release view "$TAG" >/dev/null 2>&1 || gh release create "$TAG" --prerelease --title "쎈스컬 최신 빌드 (main)" \
+              --notes "main 브랜치에 새 커밋이 올라올 때마다 자동으로 갈아 끼워지는 빌드입니다. sense_cull.exe 하나만 받아서 실행하세요."
+          fi
+          gh release upload "$TAG" dist/sense_cull.exe dist/FFMPEG-LICENSE.txt --clobber
+
+  # 맥: 나중을 위해 ffmpeg 정적 링크 빌드가 깨지지 않는지 확인
+  macos:
+    runs-on: macos-latest
+    steps:
+      - uses: actions/checkout@v4
+      - run: brew install nasm meson ninja pkg-config
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - id: ffcache
+        uses: actions/cache@v4
+        with:
+          path: ffmpeg-mac
+          key: libav-mac-${{ runner.arch }}-${{ hashFiles('scripts/build-ffmpeg.sh') }}
+      - if: steps.ffcache.outputs.cache-hit != 'true'
+        run: scripts/build-ffmpeg.sh native ffmpeg-mac
+      - run: cargo build --release
+        env:
+          SENSE_CULL_FFMPEG_DIR: ${{ github.workspace }}/ffmpeg-mac
