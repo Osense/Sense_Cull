@@ -164,27 +164,32 @@ impl Adjust {
 }
 
 /// 세 단계를 합친 3D LUT. 없으면 None(그대로 표시).
-pub fn bake(tech: Option<&Lut>, adj: Option<&Adjust>, look: Option<&Lut>) -> Option<(usize, Vec<f32>)> {
+/// `tech`, `look` 은 (LUT, 적용 강도 0..1). 강도는 원래 색과 LUT 결과를 섞는 비율.
+pub fn bake(tech: Option<(&Lut, f32)>, adj: Option<&Adjust>, look: Option<(&Lut, f32)>) -> Option<(usize, Vec<f32>)> {
     let adj = adj.filter(|a| !a.is_identity());
+    let tech = tech.filter(|(_, k)| *k > 0.001);
+    let look = look.filter(|(_, k)| *k > 0.001);
     if tech.is_none() && adj.is_none() && look.is_none() {
         return None;
     }
     // 원본 LUT 크기를 따르되 33~65
-    let n = [tech, look].iter().flatten().filter(|l| l.is_3d).map(|l| l.size()).max().unwrap_or(33).clamp(33, 65);
+    let n = [tech, look].iter().flatten().map(|(l, _)| l).filter(|l| l.is_3d).map(|l| l.size()).max().unwrap_or(33).clamp(33, 65);
     let mut out = Vec::with_capacity(n * n * n * 3);
     let s = 1.0 / (n - 1) as f32;
     for b in 0..n {
         for g in 0..n {
             for r in 0..n {
                 let mut c = [r as f32 * s, g as f32 * s, b as f32 * s];
-                if let Some(l) = tech {
-                    c = l.sample(c);
+                if let Some((l, k)) = tech {
+                    let o = l.sample(c);
+                    c = [c[0] + (o[0] - c[0]) * k, c[1] + (o[1] - c[1]) * k, c[2] + (o[2] - c[2]) * k];
                 }
                 if let Some(a) = adj {
                     c = a.apply(c);
                 }
-                if let Some(l) = look {
-                    c = l.sample(c);
+                if let Some((l, k)) = look {
+                    let o = l.sample(c);
+                    c = [c[0] + (o[0] - c[0]) * k, c[1] + (o[1] - c[1]) * k, c[2] + (o[2] - c[2]) * k];
                 }
                 out.extend(c.iter().map(|v| v.clamp(0.0, 1.0)));
             }

@@ -23,6 +23,9 @@ pub struct Config {
     pub look_on: bool,
     pub adjust_on: bool,
     pub adjust: crate::grade::Adjust,
+    /// LUT 적용 강도 0..1
+    pub tech_mix: f32,
+    pub look_mix: f32,
     /// 적용할 때 프리미어·다빈치용 XML 도 만들기
     pub xml_on_apply: bool,
     /// 화면 언어 "ko" / "en". 비어 있으면 운영체제 언어를 따른다.
@@ -50,6 +53,8 @@ impl Default for Config {
             look_on: true,
             adjust_on: true,
             adjust: Default::default(),
+            tech_mix: 1.0,
+            look_mix: 1.0,
             xml_on_apply: false,
             lang: String::new(),
             seen_welcome: false,

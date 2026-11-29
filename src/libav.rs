@@ -25,7 +25,8 @@ struct ScDec {
 
 extern "C" {
     fn sc_open(path: *const c_char, threads: c_int, info: *mut ScInfo, err: *mut c_char, errlen: c_int) -> *mut ScDec;
-    fn sc_frame(d: *mut ScDec, t: f64, keyframe_only: c_int, w: c_int, h: c_int, rgb: *mut u8, got_t: *mut f64, err: *mut c_char, errlen: c_int) -> c_int;
+    fn sc_keyframes(d: *mut ScDec, out: *mut f64, max: c_int) -> c_int;
+    fn sc_frame(d: *mut ScDec, t: f64, flags: c_int, w: c_int, h: c_int, rgb: *mut u8, got_t: *mut f64, err: *mut c_char, errlen: c_int) -> c_int;
     fn sc_close(d: *mut ScDec);
 }
 
@@ -65,12 +66,22 @@ impl Decoder {
         Ok(Self { d, info })
     }
 
+    /// 키프레임 시각들(컨테이너 색인). 색인이 없으면 빈 목록.
+    pub fn keyframes(&mut self) -> Vec<f64> {
+        let mut v = vec![0f64; 200_000];
+        let n = unsafe { sc_keyframes(self.d, v.as_mut_ptr(), v.len() as c_int) }.max(0) as usize;
+        v.truncate(n);
+        v.sort_by(|a, b| a.total_cmp(b));
+        v.dedup_by(|a, b| (*a - *b).abs() < 1e-4);
+        v
+    }
+
     /// (RGB24 바이트, 실제 프레임 시각)
-    pub fn frame(&mut self, t: f64, keyframe_only: bool, w: u32, h: u32) -> Result<(Vec<u8>, f64), String> {
+    pub fn frame(&mut self, t: f64, flags: u32, w: u32, h: u32) -> Result<(Vec<u8>, f64), String> {
         let mut rgb = vec![0u8; (w * h * 3) as usize];
         let mut got = t;
         let mut err = [0 as c_char; 256];
-        let r = unsafe { sc_frame(self.d, t, keyframe_only as c_int, w as c_int, h as c_int, rgb.as_mut_ptr(), &mut got, err.as_mut_ptr(), err.len() as c_int) };
+        let r = unsafe { sc_frame(self.d, t, flags as c_int, w as c_int, h as c_int, rgb.as_mut_ptr(), &mut got, err.as_mut_ptr(), err.len() as c_int) };
         if r < 0 {
             return Err(cstr(&err));
         }

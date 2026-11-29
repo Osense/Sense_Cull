@@ -35,6 +35,14 @@ impl VideoInfo {
     }
 }
 
+/// 프레임 요청 방식(비트 조합)
+/// 키프레임만(가장 빠름, 드래그용)
+pub const KEY: u32 = 1;
+/// 디블로킹(루프 필터) 생략: 디코딩이 빨라지고 화질이 아주 약간 거칠어짐
+pub const FAST: u32 = 2;
+/// 참조 안 되는 프레임(B 프레임) 건너뜀: 빠른 재생용
+pub const NONREF: u32 = 4;
+
 /// ffmpeg 가 exe 안에 들어 있는지
 pub const BUILTIN: bool = cfg!(sc_libav);
 
@@ -69,14 +77,14 @@ pub fn probe(p: &Path) -> Result<VideoInfo, String> {
 }
 
 /// 한 번만 쓰는 프레임(썸네일용). 파일을 열고 바로 닫는다.
-pub fn grab_once(p: &Path, t: f64, keyframe_only: bool, w: u32, h: u32) -> Result<(Vec<u8>, f64), String> {
+pub fn grab_once(p: &Path, t: f64, flags: u32, w: u32, h: u32) -> Result<(Vec<u8>, f64), String> {
     #[cfg(sc_libav)]
     {
-        crate::libav::Decoder::open(p, decode_threads(false))?.frame(t, keyframe_only, w, h)
+        crate::libav::Decoder::open(p, decode_threads(false))?.frame(t, flags, w, h)
     }
     #[cfg(not(sc_libav))]
     {
-        external::grab(p, t, keyframe_only, w, h)
+        external::grab(p, t, flags & KEY != 0, w, h)
     }
 }
 
@@ -87,7 +95,7 @@ thread_local! {
 }
 
 /// 화면에 띄울 프레임. 같은 파일이면 디코더를 재사용해 이어서 디코딩한다.
-pub fn grab(p: &Path, t: f64, keyframe_only: bool, w: u32, h: u32) -> Result<(Vec<u8>, f64), String> {
+pub fn grab(p: &Path, t: f64, flags: u32, w: u32, h: u32) -> Result<(Vec<u8>, f64), String> {
     #[cfg(sc_libav)]
     {
         OPEN.with(|cell| {
@@ -96,12 +104,12 @@ pub fn grab(p: &Path, t: f64, keyframe_only: bool, w: u32, h: u32) -> Result<(Ve
                 *slot = None; // 이전 파일 디코더 먼저 닫기(메모리)
                 *slot = Some((p.to_path_buf(), crate::libav::Decoder::open(p, decode_threads(true))?));
             }
-            slot.as_mut().unwrap().1.frame(t, keyframe_only, w, h)
+            slot.as_mut().unwrap().1.frame(t, flags, w, h)
         })
     }
     #[cfg(not(sc_libav))]
     {
-        external::grab(p, t, keyframe_only, w, h)
+        external::grab(p, t, flags & KEY != 0, w, h)
     }
 }
 

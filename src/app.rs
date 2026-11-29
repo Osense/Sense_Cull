@@ -45,9 +45,11 @@ struct VideoState {
     seq: u64,
     shown_seq: u64,
     /// 마지막으로 보낸 요청 (시각, 키프레임 여부)
-    last_req: Option<(f64, bool)>,
+    last_req: Option<(f64, u32)>,
     tex: Option<TextureHandle>,
     tex_exact: bool,
+    /// B 프레임을 건너뛴 빠른 재생 프레임
+    tex_fast: bool,
     tex_t: f64,
     dragging: bool,
     err: Option<String>,
@@ -85,6 +87,9 @@ pub struct App {
     probe_req: HashSet<PathBuf>,
     vs: VideoState,
     player: crate::audio::Player,
+    /// 드래그용 키프레임 미리 읽기(지금 영상)
+    scrub: Option<crate::scrub::Scrub>,
+    scrub_shown: Option<f64>,
     waves: HashMap<PathBuf, Result<crate::audio::Peaks, String>>,
     wave_req: HashSet<PathBuf>,
     /// 모니터링 LUT·보정
@@ -157,6 +162,8 @@ impl App {
             probe_req: HashSet::new(),
             vs: VideoState::default(),
             player: crate::audio::Player::new(),
+            scrub: None,
+            scrub_shown: None,
             waves: HashMap::new(),
             wave_req: HashSet::new(),
             luts,
@@ -273,6 +280,8 @@ impl App {
         self.rename_for = None;
         self.vs = VideoState::default();
         self.player.stop();
+        self.scrub = None;
+        self.scrub_shown = None;
         let Some(i) = self.cur_item() else { return };
         let it = &self.items[i];
         if it.kind.is_video() {
@@ -406,7 +415,7 @@ impl App {
                     self.probe_req.remove(&path);
                     self.probes.insert(path, info);
                 }
-                Done::Frame { path, t, keyframe_only, seq, img } => {
+                Done::Frame { path, t, flags, seq, img } => {
                     if path != self.vs.path || seq < self.vs.shown_seq {
                         continue; // 늦게 도착한 옛 요청
                     }
@@ -418,7 +427,8 @@ impl App {
                                 Some(t) => t.set(ci, egui::TextureOptions::LINEAR),
                                 None => self.vs.tex = Some(ctx.load_texture("frame", ci, egui::TextureOptions::LINEAR)),
                             }
-                            self.vs.tex_exact = !keyframe_only;
+                            self.vs.tex_exact = flags == 0;
+                            self.vs.tex_fast = flags & video::NONREF != 0;
                             self.vs.tex_t = t;
                             self.vs.err = None;
                         }
@@ -429,16 +439,39 @@ impl App {
         }
     }
 
-    fn request_frame(&mut self, keyframe_only: bool, max_w: u32) {
+    /// 드래그·빠른 셔틀 중: 미리 읽은 키프레임이 있으면 그걸 띄운다
+    fn show_scrub_frame(&mut self, ctx: &egui::Context) -> bool {
+        let Some(sc) = &self.scrub else { return false };
+        let Some((ft, jpg)) = sc.get(self.vs.pos) else { return false };
+        if self.scrub_shown != Some(ft) || self.vs.tex_exact {
+            let Some((w, h, rgb)) = crate::scrub::decode(&jpg) else { return false };
+            let ci = egui::ColorImage::from_rgb([w, h], &rgb);
+            match &mut self.vs.tex {
+                Some(t) => t.set(ci, egui::TextureOptions::LINEAR),
+                None => self.vs.tex = Some(ctx.load_texture("frame", ci, egui::TextureOptions::LINEAR)),
+            }
+            self.vs.tex_exact = false;
+            self.vs.tex_fast = false;
+            self.vs.tex_t = ft;
+            self.scrub_shown = Some(ft);
+            // 늦게 오는 이전 요청이 덮어쓰지 않게
+            self.vs.seq += 1;
+            self.vs.shown_seq = self.vs.seq;
+            self.vs.last_req = None;
+        }
+        true
+    }
+
+    fn request_frame(&mut self, flags: u32, max_w: u32) {
         let Some(Ok(info)) = self.probes.get(&self.vs.path) else { return };
         let t = self.vs.pos.clamp(0.0, (info.duration - info.frame_dur()).max(0.0));
-        if self.vs.last_req == Some((t, keyframe_only)) {
+        if self.vs.last_req == Some((t, flags)) {
             return;
         }
-        self.vs.last_req = Some((t, keyframe_only));
+        self.vs.last_req = Some((t, flags));
         let (w, h) = video::out_size(info, max_w);
         self.vs.seq += 1;
-        self.loader.front(Job::Frame { path: self.vs.path.clone(), t, keyframe_only, w, h, seq: self.vs.seq });
+        self.loader.front(Job::Frame { path: self.vs.path.clone(), t, flags, w, h, seq: self.vs.seq });
     }
 
     // ───────────────────────── 단축키 ─────────────────────────
@@ -795,7 +828,7 @@ impl App {
         let tech = pick(self.cfg.tech_on, &self.cfg.tech_lut);
         let look = pick(self.cfg.look_on, &self.cfg.look_lut);
         let adj = self.cfg.adjust_on.then_some(&self.cfg.adjust);
-        match crate::grade::bake(tech.as_deref(), adj, look.as_deref()) {
+        match crate::grade::bake(tech.as_deref().map(|l| (l, self.cfg.tech_mix)), adj, look.as_deref().map(|l| (l, self.cfg.look_mix))) {
             Some(b) => {
                 self.grader.set_lut(b);
                 self.grade_active = true;
@@ -810,14 +843,15 @@ impl App {
             return None;
         }
         let mut v = vec![];
+        let with_mix = |n: &str, k: f32| if k < 0.995 { format!("{n} {:.0}%", k * 100.0) } else { n.to_string() };
         if let Some(n) = self.cfg.tech_lut.as_ref().filter(|_| self.cfg.tech_on) {
-            v.push(n.clone());
+            v.push(with_mix(n, self.cfg.tech_mix));
         }
         if self.cfg.adjust_on && !self.cfg.adjust.is_identity() {
             v.push(tr("보정", "Adjust").into());
         }
         if let Some(n) = self.cfg.look_lut.as_ref().filter(|_| self.cfg.look_on) {
-            v.push(n.clone());
+            v.push(with_mix(n, self.cfg.look_mix));
         }
         Some(t!("모니터링: {}", "Monitoring: {}", v.join(" → ")))
     }
@@ -830,7 +864,7 @@ impl App {
             ui.small(tr("순서: 테크니컬 LUT → 보정 → 룩 LUT. 영상에만 적용돼요.", "Order: technical LUT → adjust → look LUT. Videos only."));
             ui.separator();
             let names = self.luts.names.clone();
-            let mut lut_row = |ui: &mut egui::Ui, label: &str, key: &str, on: &mut bool, sel: &mut Option<String>| {
+            let mut lut_row = |ui: &mut egui::Ui, label: &str, key: &str, on: &mut bool, sel: &mut Option<String>, mix: &mut f32| {
                 ui.horizontal(|ui| {
                     dirty |= ui.checkbox(on, format!("{label} ({key})")).changed();
                     egui::ComboBox::from_id_salt(label).width(180.0).selected_text(sel.clone().unwrap_or_else(|| tr("없음", "None").into())).show_ui(ui, |ui| {
@@ -840,10 +874,19 @@ impl App {
                         }
                     });
                 });
+                ui.horizontal(|ui| {
+                    ui.add_space(24.0);
+                    ui.label(tr("강도", "Strength"));
+                    let mut pct = *mix * 100.0;
+                    if ui.add(egui::Slider::new(&mut pct, 0.0..=100.0).step_by(1.0).suffix("%")).on_hover_text(tr("0% 는 원본 색, 100% 는 LUT 그대로", "0% = original colors, 100% = full LUT")).changed() {
+                        *mix = pct / 100.0;
+                        dirty = true;
+                    }
+                });
             };
-            lut_row(ui, tr("테크니컬 LUT", "Technical LUT"), "T", &mut self.cfg.tech_on, &mut self.cfg.tech_lut);
+            lut_row(ui, tr("테크니컬 LUT", "Technical LUT"), "T", &mut self.cfg.tech_on, &mut self.cfg.tech_lut, &mut self.cfg.tech_mix);
             ui.small(tr("   예: V-Log → Rec.709 (카메라 색공간 변환)", "   e.g. V-Log → Rec.709 (camera color space)"));
-            lut_row(ui, tr("룩 LUT", "Look LUT"), "Y", &mut self.cfg.look_on, &mut self.cfg.look_lut);
+            lut_row(ui, tr("룩 LUT", "Look LUT"), "Y", &mut self.cfg.look_on, &mut self.cfg.look_lut, &mut self.cfg.look_mix);
             ui.small(tr("   색감 LUT (709 입력용)", "   Creative LUT (expects Rec.709)"));
             ui.separator();
             dirty |= ui.checkbox(&mut self.cfg.adjust_on, tr("간단 보정 (B)", "Quick adjust (B)")).changed();
@@ -1623,9 +1666,27 @@ impl App {
 
         // 프레임 요청: 움직이는 중이면 키프레임, 멈추면 정확한 프레임
         // ffmpeg 내장 빌드는 1배속 이하 앞으로 재생을 이어서 디코딩(정확한 프레임)으로 보여 준다
+        // 2배속은 B 프레임을 건너뛰며 이어서 디코딩(부드럽게), 그보다 빠르거나 뒤로는 키프레임만
         let smooth_play = video::BUILTIN && self.vs.shuttle > 0.0 && self.vs.shuttle <= 1.0;
-        let keyframe_only = self.vs.dragging || (self.vs.shuttle != 0.0 && !smooth_play);
-        self.request_frame(keyframe_only, max_w);
+        let fast_play = video::BUILTIN && self.vs.shuttle > 1.0 && self.vs.shuttle <= 2.0;
+        let keyframe_only = self.vs.dragging || (self.vs.shuttle != 0.0 && !smooth_play && !fast_play);
+        if self.scrub.as_ref().is_none_or(|s| s.path != it.path) {
+            self.scrub = crate::scrub::Scrub::start(&it.path, &info, ui.ctx().clone());
+            self.scrub_shown = None;
+        }
+        if keyframe_only && self.show_scrub_frame(ui.ctx()) {
+            // 미리 읽어 둔 키프레임을 바로 보여 줬다
+        } else if fast_play {
+            // 이미 보여 준 프레임보다 앞을 요청하면 되감기(다시 찾기)가 되므로 건너뛴다
+            if self.vs.pos > self.vs.tex_t || self.vs.tex.is_none() {
+                self.request_frame(video::NONREF, max_w);
+            }
+        } else if keyframe_only {
+            // 움직이는 동안은 작게 받아서 더 빠르게(멈추면 원래 크기로 정확한 프레임)
+            self.request_frame(video::KEY, max_w.min(960));
+        } else {
+            self.request_frame(0, max_w);
+        }
 
         let shown_tex = self.vs.tex.as_ref().or_else(|| self.thumbs.get(&it.path));
         if let Some(t) = shown_tex {
@@ -1674,11 +1735,17 @@ impl App {
             }
         }
         let shown = if self.vs.tex.is_some() {
-            format!("{} {}", fmt_time(self.vs.tex_t), if self.vs.tex_exact { tr("정확", "exact") } else { tr("키프레임", "keyframe") })
+            format!("{} {}", fmt_time(self.vs.tex_t), if self.vs.tex_exact { tr("정확", "exact") } else if self.vs.tex_fast { tr("빠른 재생", "fast play") } else { tr("키프레임", "keyframe") })
         } else {
             "…".into()
         };
         let mut speed = if self.vs.shuttle != 0.0 { format!("   ▶ {:+}x", self.vs.shuttle) } else { String::new() };
+        if let Some(sc) = &self.scrub {
+            let (n, total) = sc.progress();
+            if total > 0 && n < total {
+                speed.push_str(&t!("   드래그 미리 읽기 {}%", "   scrub preload {}%", n * 100 / total));
+            }
+        }
         if self.player.muted() {
             speed.push_str(tr("   음소거(Shift+M)", "   muted (Shift+M)"));
         } else if info.has_audio && self.player.error.is_some() {
