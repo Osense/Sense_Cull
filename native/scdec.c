@@ -47,6 +47,7 @@ typedef struct ScDec {
     int64_t frame_dur;  // 스트림 시간 단위의 한 프레임 길이
     int64_t last_pts;   // 마지막으로 돌려준 프레임 pts (없으면 AV_NOPTS_VALUE)
     int last_exact;     // 마지막 디코딩이 정확 모드였는지
+    int last_flags;     // 마지막 건너뛰기 방식(SC_FAST|SC_NONREF)
     int eof;            // 디코더를 끝까지 비웠는지(다음엔 seek 필요)
 } ScDec;
 
@@ -143,25 +144,41 @@ static int to_rgb(ScDec *d, const AVFrame *f, int w, int h, uint8_t *rgb) {
     return 0;
 }
 
+// flags: SC_KEY = 키프레임만, SC_FAST = 디블로킹(루프 필터) 생략, SC_NONREF = 참조 안 되는 프레임(B) 건너뜀
+#define SC_KEY 1
+#define SC_FAST 2
+#define SC_NONREF 4
+
+static void set_skips(ScDec *d, int flags) {
+    d->cc->skip_loop_filter = (flags & SC_FAST) ? AVDISCARD_ALL : AVDISCARD_DEFAULT;
+    d->cc->skip_frame = (flags & SC_KEY) ? AVDISCARD_NONKEY : (flags & SC_NONREF) ? AVDISCARD_NONREF : AVDISCARD_DEFAULT;
+}
+
 static int do_seek(ScDec *d, int64_t target, int keyframe_only) {
     int r = av_seek_frame(d->fmt, d->si, target, AVSEEK_FLAG_BACKWARD);
     if (r < 0) r = av_seek_frame(d->fmt, d->si, target, AVSEEK_FLAG_BACKWARD | AVSEEK_FLAG_ANY);
     avcodec_flush_buffers(d->cc);
-    d->cc->skip_frame = keyframe_only ? AVDISCARD_NONKEY : AVDISCARD_DEFAULT;
     d->eof = 0;
     d->last_pts = AV_NOPTS_VALUE;
     return r;
 }
 
 // 반환: 0 성공, <0 실패. got_t 에 실제로 보여 주는 프레임의 시각(초).
-int sc_frame(ScDec *d, double t, int keyframe_only, int out_w, int out_h, uint8_t *rgb, double *got_t, char *err, int errlen) {
+int sc_frame(ScDec *d, double t, int flags, int out_w, int out_h, uint8_t *rgb, double *got_t, char *err, int errlen) {
     if (!d) return -1;
+    int keyframe_only = flags & SC_KEY;
+    // 건너뛰기 방식이 바뀌면 이어서 디코딩하지 않는다(참조 프레임이 빠졌을 수 있음)
+    int mode_changed = (flags & (SC_FAST | SC_NONREF)) != d->last_flags;
+    d->last_flags = flags & (SC_FAST | SC_NONREF);
     AVRational tb = d->st->time_base;
     int64_t target = d->start + (int64_t)(t / av_q2d(tb) + 0.5);
 
-    int cont = !keyframe_only && d->last_exact && !d->eof && d->last_pts != AV_NOPTS_VALUE &&
+    int cont = !keyframe_only && !mode_changed && d->last_exact && !d->eof && d->last_pts != AV_NOPTS_VALUE &&
                target > d->last_pts && target - d->last_pts <= av_rescale_q(1500, (AVRational){1, 1000}, tb);
-    if (!cont) do_seek(d, target, keyframe_only);
+    if (!cont) {
+        do_seek(d, target, keyframe_only);
+        set_skips(d, flags);
+    }
     d->last_exact = !keyframe_only;
 
     int have = 0;           // frame 에 쓸 만한 프레임이 들어 있는지
@@ -217,6 +234,20 @@ int sc_frame(ScDec *d, double t, int keyframe_only, int out_w, int out_h, uint8_
     }
     av_frame_free(&keep);
     return ret;
+}
+
+// 키프레임 시각 목록(초). 컨테이너 색인(MP4/MOV/MKV 등)에서 바로 읽으므로 디코딩하지 않는다.
+// 색인이 없는 형식(MTS 등)은 0 을 돌려준다.
+int sc_keyframes(ScDec *d, double *out, int max) {
+    if (!d) return 0;
+    int n = avformat_index_get_entries_count(d->st), k = 0;
+    double tb = av_q2d(d->st->time_base);
+    for (int i = 0; i < n && k < max; i++) {
+        const AVIndexEntry *e = avformat_index_get_entry(d->st, i);
+        if (e && (e->flags & AVINDEX_KEYFRAME) && e->timestamp != AV_NOPTS_VALUE)
+            out[k++] = (e->timestamp - d->start) * tb;
+    }
+    return k;
 }
 
 // ───────────────────────── 오디오 ─────────────────────────

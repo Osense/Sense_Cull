@@ -17,7 +17,7 @@ pub enum Job {
     Preview { path: PathBuf, kind: Kind, max_side: u32 },
     Probe { path: PathBuf },
     Waveform { path: PathBuf },
-    Frame { path: PathBuf, t: f64, keyframe_only: bool, w: u32, h: u32, seq: u64 },
+    Frame { path: PathBuf, t: f64, flags: u32, w: u32, h: u32, seq: u64 },
 }
 
 pub struct Img {
@@ -31,7 +31,7 @@ pub enum Done {
     Preview { path: PathBuf, max_side: u32, img: Result<Img, String> },
     Probe { path: PathBuf, info: Result<video::VideoInfo, String> },
     Waveform { path: PathBuf, peaks: Result<crate::audio::Peaks, String> },
-    Frame { path: PathBuf, t: f64, keyframe_only: bool, seq: u64, img: Result<Img, String> },
+    Frame { path: PathBuf, t: f64, flags: u32, seq: u64, img: Result<Img, String> },
 }
 
 #[derive(Default)]
@@ -147,10 +147,10 @@ fn run(job: Job, cache: Option<&Path>) -> Done {
             let peaks = waveform_cached(&path, cache);
             Done::Waveform { path, peaks }
         }
-        Job::Frame { path, t, keyframe_only, w, h, seq } => {
-            match video::grab(&path, t, keyframe_only, w, h) {
-                Ok((rgb, got)) => Done::Frame { path, t: got, keyframe_only, seq, img: Ok(Img { w: w as usize, h: h as usize, rgb }) },
-                Err(e) => Done::Frame { path, t, keyframe_only, seq, img: Err(e) },
+        Job::Frame { path, t, flags, w, h, seq } => {
+            match video::grab(&path, t, flags, w, h) {
+                Ok((rgb, got)) => Done::Frame { path, t: got, flags, seq, img: Ok(Img { w: w as usize, h: h as usize, rgb }) },
+                Err(e) => Done::Frame { path, t, flags, seq, img: Err(e) },
             }
         }
     }
@@ -200,7 +200,7 @@ fn thumb(path: &Path, kind: Kind, cache: Option<&Path>) -> Result<Img, String> {
         let info = video::probe(path)?;
         let (w, h) = video::out_size(&info, THUMB_SIDE);
         let t = (info.duration * 0.1).min(1.0);
-        let (rgb, _) = video::grab_once(path, t, true, w, h).or_else(|_| video::grab_once(path, 0.0, true, w, h))?;
+        let (rgb, _) = video::grab_once(path, t, video::KEY, w, h).or_else(|_| video::grab_once(path, 0.0, video::KEY, w, h))?;
         image::DynamicImage::ImageRgb8(image::RgbImage::from_raw(w, h, rgb).ok_or(crate::i18n::tr("크기 불일치", "Size mismatch"))?)
     } else {
         photo::load_thumb(path, kind == Kind::Raw, THUMB_SIDE)?
