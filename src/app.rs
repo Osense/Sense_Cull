@@ -662,7 +662,7 @@ impl App {
         ui.separator();
         ui.horizontal(|ui| {
             ui.label(egui::RichText::new(t!("구간 {}개", "{} ranges", m.ranges.len())).strong().color(crate::theme::TEXT));
-            ui.label(egui::RichText::new(tr("I 시작 · O 끝 · M 마커", "I in · O out · M marker")).small().color(crate::theme::TEXT2)).on_hover_text(tr("고른 구간은 'XML 내보내기'로 프리미어·다빈치 시퀀스가 돼요.\nCtrl+Shift+X: 이 클립 구간 모두 지우기", "Ranges become a Premiere / DaVinci sequence with 'Export XML'.\nCtrl+Shift+X: clear all ranges of this clip"));
+            ui.label(egui::RichText::new(tr("I 시작 · O 끝 · M 마커", "I in · O out · M marker")).small().color(crate::theme::TEXT2)).on_hover_text(tr("고른 구간은 '내보내기'로 프리미어·다빈치 시퀀스가 돼요.\nCtrl+Shift+X: 이 클립 구간 모두 지우기", "Ranges become a Premiere / DaVinci sequence with 'Export'.\nCtrl+Shift+X: clear all ranges of this clip"));
         });
         if let Some(t) = self.vs.mark_in {
             ui.colored_label(RANGE_IN, t!("시작점 {} (O 를 누르면 구간 완성)", "In at {} (press O to finish)", fmt_time(t)));
@@ -1049,7 +1049,7 @@ impl App {
                     }
                 });
             });
-            ui.label(egui::RichText::new(tr("끌어서 놓거나 ▲▼ 로 순서를 바꿔요. 'XML 내보내기'를 하면 이 순서대로 시퀀스가 만들어져요. 줄을 누르면 그 구간으로 가요.", "Drag rows or use ▲▼ to reorder. 'Export XML' builds the sequence in this order. Click a row to jump there.")).small().color(crate::theme::TEXT2));
+            ui.label(egui::RichText::new(tr("끌어서 놓거나 ▲▼ 로 순서를 바꿔요. '내보내기'로 XML 을 만들면 이 순서대로 시퀀스가 만들어져요. 줄을 누르면 그 구간으로 가요.", "Drag rows or use ▲▼ to reorder. 'Export' builds the sequence in this order. Click a row to jump there.")).small().color(crate::theme::TEXT2));
             ui.separator();
             if rows.is_empty() {
                 ui.add_space(20.0);
@@ -2091,7 +2091,7 @@ impl App {
                     (tr("훑어보기", "Skim"), tr("좌우 방향키로 파일 이동. 영상은 타임라인을 끌거나 J K L 로 빨리 보고, Space 로 소리와 함께 재생해요.", "Left / right arrow keys move between files. Drag the timeline or use J K L to scan videos, Space plays with sound.")),
                     (tr("고르기", "Pick"), tr("1~5 별점, P 채택, X 탈락. Alt+숫자로 즐겨찾기 폴더에 이동, Ctrl+Alt+숫자로 복사를 표시해요.", "1–5 rating, P pick, X reject. Alt+number marks a move to a favorite folder, Ctrl+Alt+number a copy.")),
                     (tr("구간 찍기", "Mark ranges"), tr("영상에서 I(시작)·O(끝)로 쓸 구간을, M 으로 마커를 찍어요.", "In a video, mark usable ranges with I (in) and O (out), and markers with M.")),
-                    (tr("적용 · 내보내기", "Apply · export"), tr("'적용하기'에서 목록을 확인하고 실행해요. 'XML 내보내기'로 프리미어·다빈치 시퀀스를 만들어 이어서 편집해요.", "Review the list in 'Apply' and run it. 'Export XML' makes a Premiere / DaVinci sequence so you can keep editing there.")),
+                    (tr("적용 · 내보내기", "Apply · export"), tr("'적용하기'에서 목록을 확인하고 실행해요. '내보내기'에서 XML·복사·이동을 한 번에 골라요.", "Review the list in 'Apply' and run it. 'Export' does XML, copy and move in one place.")),
                 ];
                 egui::Grid::new("welcome").striped(false).num_columns(2).spacing([12.0, 10.0]).show(ui, |ui| {
                     for (k, (title, body)) in steps.iter().enumerate() {
@@ -3191,6 +3191,7 @@ impl App {
                     (", .", tr("한 프레임 이동 (Shift = 1초)", "One frame (Shift = 1 second)")),
                     (tr("타임라인 드래그", "Drag the timeline"), tr("빠른 탐색(키프레임) → 놓으면 정확한 프레임", "Fast seek (keyframes) → exact frame on release")),
                     ("Ctrl+Enter", tr("적용하기 화면", "Apply screen")),
+                    ("Ctrl+E", tr("내보내기 (XML·복사·이동)", "Export (XML, copy, move)")),
                 ] {
                     ui.monospace(k);
                     ui.label(d);
