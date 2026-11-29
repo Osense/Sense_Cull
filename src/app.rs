@@ -61,6 +61,14 @@ struct VideoState {
     mark_in: Option<f64>,
 }
 
+/// 실행 중인 내보내기(복사·이동)
+struct ExportRun {
+    prog: Arc<Mutex<Progress>>,
+    xml_idxs: Vec<usize>,
+    out: PathBuf,
+    opts: crate::export::Opts,
+}
+
 enum ApplyStage {
     Closed,
     Review(Plan),
@@ -109,11 +117,14 @@ pub struct App {
     grade_dirty: bool,
     grade_err: Option<String>,
     show_grade: bool,
-    show_xml: bool,
+    show_export: bool,
+    export_run: Option<ExportRun>,
+    export_msg: Option<(bool, String)>,
+    export_last: Option<PathBuf>,
+    export_open: Option<PathBuf>,
     show_options: bool,
     show_welcome: bool,
     logo: Option<TextureHandle>,
-    xml_msg: Option<(bool, String)>,
 
     undo: Vec<Vec<(usize, Marks)>>,
     pending: HashMap<String, Marks>,
@@ -186,11 +197,14 @@ impl App {
             grade_dirty: true,
             grade_err: None,
             show_grade: false,
-            show_xml: false,
+            show_export: false,
+            export_run: None,
+            export_msg: None,
+            export_last: None,
+            export_open: None,
             show_options: false,
             show_welcome: false,
             logo,
-            xml_msg: None,
             undo: vec![],
             pending,
             pending_dirty: None,
@@ -529,6 +543,10 @@ impl App {
                 Key::Z if modifiers.command => self.do_undo(),
                 Key::A if modifiers.command => self.selected = self.view.iter().copied().collect(),
                 Key::Enter if modifiers.command => self.open_apply(),
+                Key::E if modifiers.command => {
+                    self.show_export = !self.show_export;
+                    self.export_msg = None;
+                }
                 Key::F2 => self.focus_rename = true,
                 Key::Escape => self.selected.clear(),
                 Key::X if modifiers.is_none() => {
@@ -704,14 +722,24 @@ impl App {
 
     /// 지금 목록(화면 순서 = 촬영 시각 순)의 영상들로 클립 목록 만들기. 탈락은 뺀다.
     fn xml_clips(&mut self, paths: &[PathBuf]) -> Vec<crate::xmlexport::Clip> {
+        let idxs: Vec<usize> = self
+            .view
+            .iter()
+            .copied()
+            .filter(|&i| {
+                let it = &self.items[i];
+                it.kind.is_video() && it.marks.flag != Flag::Reject && (!it.marks.ranges.is_empty() || (self.cfg.xml_whole && it.marks.flag == Flag::Pick))
+            })
+            .collect();
+        self.clips_for(&idxs, paths)
+    }
+
+    /// 이 영상들로 XML 클립 목록(영상 정보를 못 읽으면 빠짐)
+    fn clips_for(&mut self, idxs: &[usize], paths: &[PathBuf]) -> Vec<crate::xmlexport::Clip> {
         let mut out = vec![];
-        let idxs: Vec<usize> = self.view.clone();
-        for i in idxs {
+        for &i in idxs {
             let it = &self.items[i];
-            if !it.kind.is_video() || it.marks.flag == Flag::Reject {
-                continue;
-            }
-            if it.marks.ranges.is_empty() && !(self.cfg.xml_whole && it.marks.flag == Flag::Pick) {
+            if !it.kind.is_video() {
                 continue;
             }
             let info = match self.probes.get(&it.path) {
@@ -1112,50 +1140,476 @@ impl App {
         self.show_rough = open;
     }
 
-    fn xml_window(&mut self, ctx: &egui::Context) {
-        let mut open = self.show_xml;
-        egui::Window::new(tr("프리미어 · 다빈치로 보내기 (XML)", "Send to Premiere · DaVinci (XML)")).open(&mut open).resizable(false).default_width(420.0).show(ctx, |ui| {
-            ui.label(tr("쎈스컬에서 고른 구간을 프리미어 프로·다빈치 리졸브 시퀀스로 보내요.", "Sends the ranges you picked to a Premiere Pro / DaVinci Resolve sequence."));
-            ui.add_space(4.0);
-            egui::Grid::new("xmlhelp").num_columns(2).spacing([8.0, 4.0]).show(ui, |ui| {
-                for (n, t) in [
-                    ("1", tr("영상에서 I(시작)·O(끝)로 구간을 골라요. 한 클립에 여러 구간도 돼요. M 은 마커.", "Mark ranges with I (in) and O (out). A clip can have several ranges. M adds a marker.")),
-                    ("2", tr("아래 'XML 저장'으로 파일 하나를 만들어요.", "Click 'Save XML' below to create one file.")),
-                    ("3", tr("프리미어: 파일 > 가져오기 에서 그 XML 하나만 고르면 끝. 원본 영상은 자동으로 연결돼요.", "Premiere: File > Import and pick just that XML. The original videos are linked automatically.")),
-                    ("", tr("다빈치: 파일 > 가져오기 > 타임라인 에서 XML 을 골라요.", "DaVinci: File > Import > Timeline and pick the XML.")),
-                ] {
-                    ui.strong(n);
-                    ui.label(t);
-                    ui.end_row();
-                }
-            });
-            ui.add_space(4.0);
-            ui.small(tr("파일을 옮기거나 이름을 바꿀 예정이면, 여기 말고 '적용하기' 화면에서 'XML 도 같이 만들기'를 켜세요. 옮긴 뒤의 위치로 만들어 줘요.", "If you will move or rename files, turn on 'Also create XML' on the Apply screen instead. The XML then points to the new locations."));
-            ui.separator();
-            ui.checkbox(&mut self.cfg.xml_whole, tr("구간을 안 고른 채택(P) 클립은 통째로 넣기", "Include whole picked (P) clips that have no ranges"));
-            ui.small(tr("순서: '러프컷' 창에서 정한 순서(안 정했으면 촬영 순). 탈락(X) 클립은 빠져요. 별점·키워드는 클립 설명에, 색 라벨은 라벨 색으로, 마커 메모는 마커로, 키워드는 빈(bin)으로 들어가요.", "Order: as set in the 'Rough cut' window (capture order if not set). Rejected (X) clips are left out. Ratings and keywords go into the clip comment, color labels into label colors, marker notes into markers, keywords into bins."));
+    // ───────────────────────── 내보내기 (XML · 복사 · 이동) ─────────────────────────
+
+    fn export_window(&mut self, ctx: &egui::Context) {
+        use crate::export::{self, Action, Target};
+        use crate::theme::{step_no, TEXT, TEXT2};
+        if !self.show_export {
+            return;
+        }
+        // 실행 중이던 복사·이동이 끝났으면 결과 반영(한 번만)
+        if self.export_run.as_ref().is_some_and(|r| r.prog.lock().unwrap().finished) {
+            let run = self.export_run.take().unwrap();
+            self.finish_export(run);
+        }
+        let running = self.export_run.is_some();
+        let mut open = true;
+        let mut o = self.cfg.export.clone();
+        let selected = self.targets();
+        let view = self.view.clone();
+        let targets = [Target::Selected, Target::Picks, Target::Rating, Target::Ranges, Target::Label, Target::Visible];
+        let counts: Vec<usize> = targets.iter().map(|&t| export::pick(&self.items, &o, t, &selected, &view).len()).collect();
+        let idxs = export::pick(&self.items, &o, o.target, &selected, &view);
+        // XML 만일 때 폴더를 안 골랐으면 지금 폴더에 저장
+        let out = o.out_dir.clone().or_else(|| if o.action == Action::XmlOnly { self.folder.clone() } else { None });
+        let plan = export::plan(&self.items, &idxs, &crate::export::Opts { out_dir: out.clone(), ..o.clone() });
+        let xml_idxs: Vec<usize> = idxs.iter().copied().filter(|&i| self.items[i].kind.is_video() && (o.whole || !self.items[i].marks.ranges.is_empty())).collect();
+        let (n_ranges, n_clips) = if o.xml() {
             let paths: Vec<PathBuf> = self.items.iter().map(|it| it.path.clone()).collect();
-            let clips = self.xml_clips(&paths);
-            let n = crate::xmlexport::count(&clips, self.cfg.xml_whole);
-            ui.label(t!("들어갈 구간: {n}개 (클립 {}개)", "Ranges to export: {n} ({} clips)", clips.iter().filter(|c| !crate::xmlexport::clip_ranges(c, self.cfg.xml_whole).is_empty()).count()));
-            if ui.add_enabled(n > 0, crate::theme::primary(tr("XML 저장…", "Save XML…"))).clicked() {
-                let default_dir = self.folder.clone();
-                let mut dlg = rfd::FileDialog::new().add_filter("XML", &["xml"]).set_file_name(t!("쎈스컬_{}.xml", "SenseCull_{}.xml", chrono::Local::now().format("%Y%m%d_%H%M")));
-                if let Some(d) = default_dir {
-                    dlg = dlg.set_directory(d);
-                }
-                if let Some(dest) = dlg.save_file() {
-                    self.xml_msg = Some(match self.write_xml(&dest, &paths) {
-                        Ok(n) => (true, t!("저장했어요: {} (구간 {n}개). 프리미어에서 파일 > 가져오기로 여세요.", "Saved: {} ({n} ranges). Open it in Premiere with File > Import.", dest.display())),
-                        Err(e) => (false, e),
+            let clips = self.clips_for(&xml_idxs, &paths);
+            (crate::xmlexport::count(&clips, o.whole), clips.len())
+        } else {
+            (0, 0)
+        };
+        let n_photos = idxs.iter().filter(|&&i| !self.items[i].kind.is_video()).count();
+        let n_videos = idxs.len() - n_photos;
+        let total: u64 = idxs.iter().map(|&i| self.items[i].size).sum();
+        let mut go = false;
+
+        let head = |ui: &mut egui::Ui, n: usize, title: &str, sub: &str| {
+            ui.add_space(10.0);
+            ui.horizontal(|ui| {
+                step_no(ui, n);
+                ui.label(egui::RichText::new(title).strong().size(14.5).color(TEXT));
+            });
+            if !sub.is_empty() {
+                ui.label(egui::RichText::new(sub).size(12.0).color(TEXT2));
+            }
+            ui.add_space(4.0);
+        };
+        let note = |ui: &mut egui::Ui, s: &str| {
+            ui.label(egui::RichText::new(s).size(12.0).color(TEXT2));
+        };
+
+        egui::Window::new(tr("내보내기", "Export"))
+            .open(&mut open)
+            .collapsible(false)
+            .resizable(false)
+            .default_width(940.0)
+            .anchor(egui::Align2::CENTER_CENTER, Vec2::ZERO)
+            .show(ctx, |ui| {
+                note(ui, tr("고른 파일을 프리미어·다빈치용 XML 로 보내거나, 내보낼 폴더로 복사·이동해요. 오른쪽 아래 보라색 버튼을 누르기 전에는 아무 파일도 바뀌지 않아요.", "Send the files you chose as an XML for Premiere / DaVinci, or copy / move them to an output folder. No file changes until you press the purple button at the bottom right."));
+                ui.horizontal_top(|ui| {
+                    // ── 왼쪽: 옵션 ──
+                    ui.vertical(|ui| {
+                        ui.set_width(560.0);
+                        egui::ScrollArea::vertical().id_salt("exp_opts").max_height(ctx.content_rect().height() - 190.0).min_scrolled_height(ctx.content_rect().height() - 190.0).show(ui, |ui| {
+                            ui.add_enabled_ui(!running, |ui| {
+                                // 01 대상
+                                head(ui, 1, tr("무엇을 내보낼까요?", "What to export?"), tr("하나만 고르세요. 오른쪽 숫자가 들어갈 파일 수예요.", "Pick one. The number is how many files it covers."));
+                                egui::Grid::new("exp_target").num_columns(3).spacing([10.0, 6.0]).show(ui, |ui| {
+                                    for (k, &t) in targets.iter().enumerate() {
+                                        let (name, desc) = match t {
+                                            Target::Selected => (tr("선택한 파일", "Selected files"), tr("썸네일에서 Ctrl·Shift+클릭으로 고른 것 (안 골랐으면 지금 보는 파일)", "Ctrl / Shift-clicked in the thumbnails (or the file you are viewing)")),
+                                            Target::Picks => (tr("채택(P)한 파일", "Picked (P) files"), tr("P 로 채택 표시한 사진·영상", "Photos and videos marked with P")),
+                                            Target::Rating => (tr("별점 이상", "Rated at least"), ""),
+                                            Target::Ranges => (tr("I/O 구간을 넣은 영상", "Videos with I/O ranges"), tr("I·O 로 구간을 고른 영상만", "Only videos where you marked ranges with I and O")),
+                                            Target::Label => (tr("색 라벨", "Color label"), ""),
+                                            Target::Visible => (tr("지금 목록 전체", "Everything listed now"), tr("위쪽 필터가 걸린 그대로", "As filtered in the top bar")),
+                                        };
+                                        ui.radio_value(&mut o.target, t, name);
+                                        ui.label(egui::RichText::new(format!("{}", counts[k])).strong().color(if counts[k] > 0 { crate::theme::BRAND } else { TEXT2 }));
+                                        ui.horizontal(|ui| match t {
+                                            Target::Rating => {
+                                                for s in 1..=5u8 {
+                                                    let on = s <= o.min_rating;
+                                                    if ui.add(egui::Button::new(egui::RichText::new("★").color(if on { STAR } else { TEXT2 })).frame(false)).clicked() {
+                                                        o.min_rating = s;
+                                                        o.target = Target::Rating;
+                                                    }
+                                                }
+                                                note(ui, &t!("{}점 이상", "{}+ stars", o.min_rating));
+                                            }
+                                            Target::Label => {
+                                                for l in crate::model::Label::ALL {
+                                                    let [r, g, b] = l.rgb();
+                                                    let (rect, resp) = ui.allocate_exact_size(Vec2::splat(18.0), Sense::click());
+                                                    ui.painter().circle_filled(rect.center(), 7.0, Color32::from_rgb(r, g, b));
+                                                    if o.label == l {
+                                                        ui.painter().circle_stroke(rect.center(), 9.0, Stroke::new(1.5, TEXT));
+                                                    }
+                                                    if resp.on_hover_text(l.name()).clicked() {
+                                                        o.label = l;
+                                                        o.target = Target::Label;
+                                                    }
+                                                }
+                                                note(ui, o.label.name());
+                                            }
+                                            _ => note(ui, desc),
+                                        });
+                                        ui.end_row();
+                                    }
+                                });
+                                ui.checkbox(&mut o.skip_rejects, tr("탈락(X) 표시한 파일은 빼기", "Leave out rejected (X) files"));
+
+                                // 02 방법
+                                head(ui, 2, tr("어떻게 내보낼까요?", "How?"), "");
+                                ui.horizontal(|ui| {
+                                    for (a, title, sub) in [
+                                        (Action::XmlOnly, tr("XML 만", "XML only"), tr("파일은 그대로 두고, 원본을 가리키는 XML 하나만 만들어요", "Files stay where they are. One XML that points to the originals")),
+                                        (Action::Copy, tr("복사", "Copy"), tr("내보낼 폴더로 복사해요. 원본은 그대로 남아요", "Copied to the output folder. Originals stay")),
+                                        (Action::Move, tr("이동", "Move"), tr("내보낼 폴더로 옮겨요. 지금 폴더에서는 빠져요", "Moved to the output folder. They leave this folder")),
+                                    ] {
+                                        let on = o.action == a;
+                                        let r = egui::Frame::new()
+                                            .fill(if on { crate::theme::brand_soft() } else { crate::theme::RAISED })
+                                            .stroke(Stroke::new(1.0, if on { crate::theme::BRAND } else { crate::theme::LINE }))
+                                            .corner_radius(10)
+                                            .inner_margin(10)
+                                            .show(ui, |ui| {
+                                                ui.vertical(|ui| {
+                                                    ui.set_width(150.0);
+                                                    ui.set_min_height(54.0);
+                                                    ui.label(egui::RichText::new(title).strong().size(14.0).color(if on { TEXT } else { TEXT2 }));
+                                                    ui.label(egui::RichText::new(sub).size(11.5).color(TEXT2));
+                                                });
+                                            })
+                                            .response
+                                            .interact(Sense::click());
+                                        if r.on_hover_cursor(egui::CursorIcon::PointingHand).clicked() {
+                                            o.action = a;
+                                        }
+                                    }
+                                });
+                                if o.action != Action::XmlOnly {
+                                    ui.checkbox(&mut o.make_xml, tr("XML 도 같이 만들기 (복사·이동한 파일을 가리켜요)", "Also make an XML (points to the copied / moved files)"));
+                                }
+
+                                // 03 폴더
+                                head(ui, 3, tr("어디로 보낼까요?", "Where to?"), if o.action == Action::XmlOnly { tr("XML 파일을 저장할 폴더예요. 안 고르면 지금 폴더에 저장해요.", "Where the XML is saved. If not set, the current folder.") } else { tr("파일과 XML 이 이 폴더로 가요.", "Files and the XML go into this folder.") });
+                                ui.horizontal(|ui| {
+                                    if ui.button(tr("폴더 고르기…", "Choose folder…")).clicked() {
+                                        let mut d = rfd::FileDialog::new();
+                                        if let Some(f) = o.out_dir.clone().or_else(|| self.folder.clone()) {
+                                            d = d.set_directory(f);
+                                        }
+                                        if let Some(d) = d.pick_folder() {
+                                            o.out_dir = Some(d);
+                                        }
+                                    }
+                                    match &o.out_dir {
+                                        Some(d) => {
+                                            ui.add(egui::Label::new(egui::RichText::new(d.display().to_string()).color(TEXT)).truncate());
+                                        }
+                                        None if o.action == Action::XmlOnly => note(ui, &t!("지금 폴더: {}", "Current folder: {}", self.folder.as_ref().map(|f| f.display().to_string()).unwrap_or_default())),
+                                        None => {
+                                            ui.colored_label(ACCENT, tr("아직 안 골랐어요", "Not chosen yet"));
+                                        }
+                                    }
+                                });
+                                ui.add_enabled_ui(o.action != Action::XmlOnly, |ui| {
+                                    ui.horizontal(|ui| {
+                                        ui.checkbox(&mut o.use_sub, tr("하위 폴더로 나누기", "Split into subfolders"));
+                                        ui.add_enabled(o.use_sub, egui::TextEdit::singleline(&mut o.sub_rule).desired_width(220.0));
+                                    });
+                                    if o.use_sub {
+                                        ui.horizontal_wrapped(|ui| {
+                                            note(ui, tr("빠른 선택:", "Quick:"));
+                                            for (name, rule) in [
+                                                (tr("날짜별", "By date"), "{년}-{월}-{일}"),
+                                                (tr("카메라별", "By camera"), "{카메라}"),
+                                                (tr("사진/영상", "Photo / video"), "{종류}"),
+                                                (tr("별점별", "By rating"), "{별점}"),
+                                                (tr("날짜/종류", "Date / type"), "{년}-{월}-{일}/{종류}"),
+                                            ] {
+                                                if crate::theme::chip(ui, o.sub_rule == rule, name).on_hover_text(rule).clicked() {
+                                                    o.sub_rule = rule.into();
+                                                }
+                                            }
+                                        });
+                                        note(ui, tr("/ 로 폴더를 한 단계 더 나눠요. 태그는 아래 이름 규칙과 같아요.", "Use / for another folder level. Tags are the same as the naming rule below."));
+                                    }
+                                });
+
+                                // 04 이름
+                                head(ui, 4, tr("파일 이름은?", "File names?"), if o.action == Action::XmlOnly { tr("XML 만 만들 때는 원본 이름을 그대로 써요.", "With XML only, the original names are kept.") } else { "" });
+                                ui.add_enabled_ui(o.action != Action::XmlOnly, |ui| {
+                                    ui.horizontal(|ui| {
+                                        ui.radio_value(&mut o.use_name, false, tr("원래 이름 그대로", "Keep original names"));
+                                        ui.radio_value(&mut o.use_name, true, tr("규칙으로 바꾸기", "Rename with a rule"));
+                                        ui.add_enabled(o.use_name, egui::TextEdit::singleline(&mut o.name_rule).desired_width(240.0));
+                                    });
+                                    if o.use_name {
+                                        egui::Grid::new("exp_tags").num_columns(2).spacing([10.0, 4.0]).show(ui, |ui| {
+                                            for (group, tags) in apply::tag_groups() {
+                                                note(ui, group);
+                                                ui.horizontal_wrapped(|ui| {
+                                                    for (tag, ex) in tags {
+                                                        if ui.small_button(tag).on_hover_text(t!("예: {ex}", "e.g. {ex}")).clicked() {
+                                                            o.name_rule.push_str(tag);
+                                                        }
+                                                    }
+                                                });
+                                                ui.end_row();
+                                            }
+                                        });
+                                        note(ui, tr("오른쪽 '파일 이름 바꾸기'로 직접 지은 이름이 있으면 그 이름이 먼저예요. 이름이 겹치면 _2 처럼 번호를 붙여요.", "Names you typed in 'Rename' on the right win. Clashing names get _2 and so on."));
+                                    }
+                                });
+
+                                // 05 그 밖에
+                                head(ui, 5, tr("그 밖의 설정", "More options"), "");
+                                ui.add_enabled_ui(o.xml(), |ui| {
+                                    ui.checkbox(&mut o.whole, tr("XML: I/O 구간이 없는 영상은 통째로 넣기 (끄면 구간 있는 영상만)", "XML: include whole videos that have no I/O ranges (off = only videos with ranges)"));
+                                });
+                                ui.add_enabled_ui(o.action != Action::XmlOnly, |ui| {
+                                    ui.checkbox(&mut o.write_xmp, tr("별점·라벨·키워드를 보낸 파일 옆 XMP 로 같이 쓰기 (라이트룸·브리지에서 보여요)", "Write ratings, labels and keywords to XMP next to the sent files (shows in Lightroom / Bridge)"));
+                                    ui.checkbox(&mut o.verify, tr("복사 후 원본과 한 번 더 비교해서 확인", "Verify copies against the originals"));
+                                });
+                            });
+                        });
                     });
+                    ui.separator();
+                    // ── 오른쪽: 결과 미리보기 ──
+                    ui.vertical(|ui| {
+                        ui.set_width(320.0);
+                        ui.add_space(10.0);
+                        ui.label(egui::RichText::new(tr("결과 미리보기", "Preview")).strong().size(14.5).color(TEXT));
+                        ui.add_space(4.0);
+                        egui::Frame::new().fill(crate::theme::RAISED).corner_radius(10).inner_margin(12).show(ui, |ui| {
+                            ui.set_width(296.0);
+                            let verb = match o.action {
+                                Action::XmlOnly => tr("XML 에 넣을 파일", "Files for the XML"),
+                                Action::Copy => tr("복사할 파일", "Files to copy"),
+                                Action::Move => tr("옮길 파일", "Files to move"),
+                            };
+                            ui.label(egui::RichText::new(t!("{verb} {}개", "{verb}: {}", idxs.len())).size(18.0).strong().color(TEXT));
+                            note(ui, &t!("사진 {n_photos} · 영상 {n_videos} · {}", "{n_photos} photos · {n_videos} videos · {}", human_size(total)));
+                            if o.action != Action::XmlOnly {
+                                ui.add_space(6.0);
+                                match &out {
+                                    Some(d) => {
+                                        note(ui, tr("보낼 곳", "To"));
+                                        ui.add(egui::Label::new(egui::RichText::new(d.display().to_string()).color(TEXT)).truncate());
+                                        for op in plan.ops.iter().take(4) {
+                                            let rel = op.dest.strip_prefix(d).unwrap_or(&op.dest).display().to_string();
+                                            ui.add_space(2.0);
+                                            ui.label(egui::RichText::new(op.src.file_name().unwrap_or_default().to_string_lossy()).size(11.5).color(TEXT));
+                                            ui.add(egui::Label::new(egui::RichText::new(format!("→ {rel}")).size(11.5).color(crate::theme::SKY)).wrap());
+                                        }
+                                        if plan.ops.len() > 4 {
+                                            note(ui, &t!("… 외 {}개", "… and {} more", plan.ops.len() - 4));
+                                        }
+                                        let clash = plan.ops.iter().filter(|o| o.warning.is_some()).count();
+                                        if clash > 0 {
+                                            ui.colored_label(ACCENT, t!("이름 겹침 {clash}개는 번호를 붙여요", "{clash} name clashes get a number"));
+                                        }
+                                    }
+                                    None => {
+                                        ui.colored_label(ACCENT, tr("03 에서 보낼 폴더를 고르세요", "Choose the folder in 03"));
+                                    }
+                                }
+                                if o.action == Action::Move && !idxs.is_empty() {
+                                    ui.colored_label(MOVE, tr("옮긴 파일은 지금 목록에서 빠져요", "Moved files leave the current list"));
+                                }
+                            }
+                            if o.xml() {
+                                ui.add_space(6.0);
+                                ui.separator();
+                                if n_ranges > 0 {
+                                    ui.label(egui::RichText::new(t!("XML: 구간 {n_ranges}개 · 클립 {n_clips}개", "XML: {n_ranges} ranges · {n_clips} clips")).strong().color(TEXT));
+                                    note(ui, match o.action {
+                                        Action::XmlOnly => tr("원본 위치를 가리켜요", "Points to the originals"),
+                                        Action::Copy => tr("복사한 사본을 가리켜요", "Points to the copies"),
+                                        Action::Move => tr("옮긴 뒤의 위치를 가리켜요", "Points to the new locations"),
+                                    });
+                                    if let Some(d) = &out {
+                                        ui.add(egui::Label::new(egui::RichText::new(d.join(t!("쎈스컬_….xml", "SenseCull_….xml")).display().to_string()).size(11.5).color(TEXT2)).truncate());
+                                    }
+                                    note(ui, tr("순서: 러프컷 창의 순서(안 정했으면 촬영 순)", "Order: as in the Rough cut window (else capture order)"));
+                                } else {
+                                    ui.colored_label(ACCENT, tr("XML 에 들어갈 영상 구간이 없어요", "No video ranges for the XML"));
+                                    note(ui, tr("영상에서 I·O 로 구간을 고르거나, 05 의 '통째로 넣기'를 켜세요.", "Mark ranges with I and O, or turn on 'include whole videos' in 05."));
+                                }
+                                if n_photos > 0 {
+                                    note(ui, &t!("사진 {n_photos}개는 XML 에 안 들어가요", "{n_photos} photos are not in the XML"));
+                                }
+                            }
+                        });
+                        ui.add_space(10.0);
+
+                        // 실행 / 진행
+                        if let Some(run) = &self.export_run {
+                            let p = run.prog.lock().unwrap();
+                            let frac = if p.total_bytes > 0 { p.done_bytes as f32 / p.total_bytes as f32 } else { 0.0 };
+                            ui.add(egui::ProgressBar::new(frac).show_percentage());
+                            note(ui, &p.current);
+                            ctx.request_repaint_after(std::time::Duration::from_millis(100));
+                        } else {
+                            let ready = !idxs.is_empty() && out.is_some() && (o.action != Action::XmlOnly || n_ranges > 0);
+                            let label = match o.action {
+                                Action::XmlOnly => t!("XML 만들기", "Make XML"),
+                                Action::Copy => t!("{}개 복사하기", "Copy {} files", idxs.len()),
+                                Action::Move => t!("{}개 옮기기", "Move {} files", idxs.len()),
+                            };
+                            if ui.add_enabled(ready, crate::theme::primary(&label).min_size(Vec2::new(296.0, 36.0))).clicked() {
+                                go = true;
+                            }
+                        }
+                        if let Some((ok, m)) = &self.export_msg {
+                            ui.add_space(6.0);
+                            ui.colored_label(if *ok { PICK } else { REJECT }, m);
+                            if *ok {
+                                if let Some(d) = &self.export_last {
+                                    if ui.button(tr("내보낸 폴더를 쎈스컬에서 열기", "Open the output folder in Sense Cull")).clicked() {
+                                        self.export_open = Some(d.clone());
+                                    }
+                                }
+                            }
+                        }
+                        ui.add_space(6.0);
+                        egui::CollapsingHeader::new(egui::RichText::new(tr("프리미어·다빈치에서 여는 법", "Opening in Premiere / DaVinci")).size(12.0)).show(ui, |ui| {
+                            note(ui, tr("프리미어: 파일 > 가져오기 에서 XML 을 고르면 시퀀스와 빈(키워드)이 생기고 영상이 자동으로 연결돼요.", "Premiere: File > Import and pick the XML. A sequence and bins (keywords) appear and the videos are linked."));
+                            note(ui, tr("다빈치: 파일 > 가져오기 > 타임라인 에서 XML 을 골라요.", "DaVinci: File > Import > Timeline and pick the XML."));
+                            note(ui, tr("별점·키워드는 클립 설명에, 색 라벨은 라벨 색으로, 마커 메모는 마커로 들어가요.", "Ratings and keywords go into clip comments, labels into label colors, marker notes into markers."));
+                        });
+                    });
+                });
+            });
+
+        let changed = serde_json::to_string(&o).ok() != serde_json::to_string(&self.cfg.export).ok();
+        self.cfg.export = o.clone();
+        if changed {
+            self.export_msg = None;
+        }
+        if go {
+            self.store.save_config(&self.cfg);
+            let out = out.unwrap();
+            if o.action == Action::XmlOnly {
+                let paths: Vec<PathBuf> = self.items.iter().map(|it| it.path.clone()).collect();
+                self.export_msg = Some(match self.save_export_xml(&xml_idxs, &paths, &out, o.whole) {
+                    Ok((dest, n)) => {
+                        self.export_last = None;
+                        (true, t!("XML 을 만들었어요 (구간 {n}개): {}", "XML saved ({n} ranges): {}", dest.display()))
+                    }
+                    Err(e) => (false, e),
+                });
+                self.status = self.export_msg.as_ref().unwrap().1.clone();
+            } else {
+                let prog = Arc::new(Mutex::new(Progress::default()));
+                apply::execute(plan, self.items.clone(), o.verify, prog.clone(), ctx.clone());
+                self.export_run = Some(ExportRun { prog, xml_idxs, out, opts: o });
+                self.export_msg = None;
+            }
+        }
+        if let Some(d) = self.export_open.take() {
+            self.show_export = false;
+            self.open_folder(d);
+            return;
+        }
+        self.show_export = open || running;
+    }
+
+    /// 대상 영상들의 XML 을 out 폴더에 새 이름으로 저장
+    fn save_export_xml(&mut self, idxs: &[usize], paths: &[PathBuf], out: &Path, whole: bool) -> Result<(PathBuf, usize), String> {
+        let clips = self.clips_for(idxs, paths);
+        let n = crate::xmlexport::count(&clips, whole);
+        if n == 0 {
+            return Err(tr("XML 에 들어갈 영상 구간이 없어요.", "No video ranges for the XML.").into());
+        }
+        std::fs::create_dir_all(out).map_err(|e| t!("폴더를 못 만들었어요: {e}", "Could not create the folder: {e}"))?;
+        let stem = t!("쎈스컬_{}", "SenseCull_{}", chrono::Local::now().format("%Y%m%d_%H%M"));
+        let (dest, _) = apply::unique_dest(out, &stem, "xml", Path::new(""), &mut HashSet::new());
+        std::fs::write(&dest, crate::xmlexport::build(&stem, &clips, whole)).map_err(|e| t!("저장 실패: {e}", "Save failed: {e}"))?;
+        Ok((dest, n))
+    }
+
+    /// 복사·이동이 끝난 뒤: 사본 옆 XMP, 사본을 가리키는 XML, 옮긴 파일 목록 정리
+    fn finish_export(&mut self, run: ExportRun) {
+        let p = run.prog.lock().unwrap();
+        let (copied, moved, failures) = (p.copied.clone(), p.moved.clone(), p.failures);
+        drop(p);
+        let o = &run.opts;
+        let mut paths: Vec<PathBuf> = self.items.iter().map(|it| it.path.clone()).collect();
+        let mut done: HashSet<usize> = HashSet::new();
+        for (i, np) in copied.iter().chain(moved.iter()) {
+            paths[*i] = np.clone();
+            done.insert(*i);
+        }
+        let mut xmp_fail = 0;
+        if o.write_xmp {
+            for (i, np) in copied.iter().chain(moved.iter()) {
+                if crate::xmp::write(np, &self.items[*i].marks).is_err() {
+                    xmp_fail += 1;
                 }
             }
-            if let Some((ok, m)) = &self.xml_msg {
-                ui.colored_label(if *ok { PICK } else { REJECT }, m);
+        }
+        let mut msg = match o.action {
+            crate::export::Action::Move => t!("{}개를 옮겼어요", "Moved {} files", moved.len()),
+            _ => t!("{}개를 복사했어요", "Copied {} files", copied.len()),
+        };
+        if failures > 0 {
+            msg += &t!(" · 실패 {failures}개", " · {failures} failed");
+        }
+        if xmp_fail > 0 {
+            msg += &t!(" · XMP 실패 {xmp_fail}개", " · {xmp_fail} XMP failed");
+        }
+        let mut ok = failures == 0;
+        if o.make_xml {
+            let xi: Vec<usize> = run.xml_idxs.iter().copied().filter(|i| done.contains(i)).collect();
+            match self.save_export_xml(&xi, &paths, &run.out, o.whole) {
+                Ok((dest, n)) => msg += &t!(" · XML(구간 {n}개): {}", " · XML ({n} ranges): {}", dest.file_name().unwrap_or_default().to_string_lossy()),
+                Err(e) => {
+                    ok = false;
+                    msg += &t!(" · XML 안 만듦: {e}", " · XML not made: {e}");
+                }
             }
-        });
-        self.show_xml = open;
+        }
+        // 옮긴 파일: 경로를 바꾸고, 지금 폴더 밖이면 목록에서 뺀다
+        if !moved.is_empty() {
+            let mut remove = HashSet::new();
+            for (i, np) in &moved {
+                self.items[*i].path = np.clone();
+                if o.write_xmp {
+                    let m = &mut self.items[*i];
+                    m.saved_marks.rating = m.marks.rating;
+                    m.saved_marks.flag = m.marks.flag;
+                    m.saved_marks.label = m.marks.label;
+                    m.saved_marks.keywords = m.marks.keywords.clone();
+                }
+                let inside = self.folder.as_ref().is_some_and(|f| if self.cfg.recursive { np.starts_with(f) } else { np.parent() == Some(f.as_path()) });
+                if !inside {
+                    remove.insert(*i);
+                }
+            }
+            let mut k = 0;
+            self.items.retain(|_| {
+                let keep = !remove.contains(&k);
+                k += 1;
+                keep
+            });
+            self.pending.clear();
+            for it in &self.items {
+                if it.dirty() {
+                    self.pending.insert(it.path.to_string_lossy().to_string(), it.marks.clone());
+                }
+            }
+            self.pending_dirty = Some(Instant::now());
+            self.undo.clear();
+            self.selected.clear();
+            self.thumbs.clear();
+            self.thumb_req.clear();
+            self.previews.clear();
+            self.preview_order.clear();
+            self.compute_scenes();
+            self.rebuild_view();
+            self.on_current_changed();
+            self.flush_pending();
+        }
+        self.status = msg.clone();
+        self.export_last = Some(run.out.clone());
+        self.export_msg = Some((ok, msg));
     }
 
     // ───────────────────────── 모니터링 LUT·보정 ─────────────────────────
@@ -1549,9 +2003,13 @@ impl App {
                 if ui.add(egui::Button::new(t!("러프컷 {n_seg}", "Rough cut {n_seg}")).selected(self.show_rough)).on_hover_text(tr("고른 구간(I/O)을 시퀀스에 들어갈 순서대로 보고 바꿔요", "See and reorder the picked ranges as they will appear in the sequence")).clicked() {
                     self.show_rough = !self.show_rough;
                 }
-                if ui.button(tr("XML 내보내기", "Export XML")).on_hover_text(tr("고른 구간(I/O)을 프리미어·다빈치 시퀀스로 보내요", "Send picked ranges (I/O) to a Premiere / DaVinci sequence")).clicked() {
-                    self.show_xml = !self.show_xml;
-                    self.xml_msg = None;
+                if ui
+                    .add(egui::Button::new(egui::RichText::new(tr("내보내기", "Export")).strong()).selected(self.show_export))
+                    .on_hover_text(tr("고른 파일을 XML 로 보내거나 폴더로 복사·이동해요. 대상·방법·폴더·이름을 한 창에서 정해요. (Ctrl+E)", "Send chosen files as XML, or copy / move them to a folder. Pick what, how, where and names in one window. (Ctrl+E)"))
+                    .clicked()
+                {
+                    self.show_export = !self.show_export;
+                    self.export_msg = None;
                 }
                 let lut_btn = egui::Button::new(tr("LUT · 보정", "LUT · Adjust")).selected(self.grade_active);
                 if ui.add(lut_btn).on_hover_text(tr("모니터링용 LUT·노출·대비 (원본에는 적용 안 돼요)", "Monitoring LUT, exposure, contrast (never applied to files)")).clicked() {
@@ -2836,7 +3294,7 @@ impl eframe::App for App {
         }
         self.help_window(&ctx);
         self.grade_window(&ctx);
-        self.xml_window(&ctx);
+        self.export_window(&ctx);
         self.rough_window(&ctx);
         self.import_window(&ctx);
         self.options_window(&ctx);

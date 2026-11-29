@@ -194,6 +194,28 @@ fn key(p: &Path) -> String {
     p.to_string_lossy().to_lowercase()
 }
 
+/// 겹치지 않는 대상 경로: 이미 있거나 이번 계획에서 쓴 이름이면 _2, _3… 을 붙인다
+pub(crate) fn unique_dest(dir: &Path, stem: &str, ext: &str, src: &Path, taken: &mut HashSet<String>) -> (PathBuf, Option<String>) {
+    let file_name = |stem: &str| if ext.is_empty() { stem.to_string() } else { format!("{stem}.{ext}") };
+    let mut dest = dir.join(file_name(stem));
+    let mut warning = None;
+    if key(&dest) != key(src) && (dest.exists() || taken.contains(&key(&dest))) {
+        let orig = dest.file_name().map(|s| s.to_string_lossy().into_owned()).unwrap_or_default();
+        let mut n = 2;
+        loop {
+            let cand = dir.join(file_name(&format!("{stem}_{n}")));
+            if !cand.exists() && !taken.contains(&key(&cand)) {
+                dest = cand;
+                break;
+            }
+            n += 1;
+        }
+        warning = Some(t!("'{orig}' 이(가) 이미 있어 번호를 붙임", "'{orig}' exists, so a number was added"));
+    }
+    taken.insert(key(&dest));
+    (dest, warning)
+}
+
 pub fn build_plan(items: &[MediaItem], opt: &PlanOptions) -> Plan {
     let mut plan = Plan::default();
     let mut taken: HashSet<String> = HashSet::new();
@@ -220,25 +242,9 @@ pub fn build_plan(items: &[MediaItem], opt: &PlanOptions) -> Plan {
         // 제자리 이름 변경은 직접 지은 이름일 때만(규칙은 내보내는 사본에만 적용)
         let local_stem = m.new_stem.as_deref().map(sanitize).unwrap_or_else(|| it.stem());
         let ext = it.ext();
-        let file_name = |stem: &str| if ext.is_empty() { stem.to_string() } else { format!("{stem}.{ext}") };
 
         let mut push = |kind: OpKind, dir: &Path, stem: &str, plan: &mut Plan| {
-            let mut dest = dir.join(file_name(stem));
-            let mut warning = None;
-            if key(&dest) != key(&it.path) && (dest.exists() || taken.contains(&key(&dest))) {
-                let orig = dest.file_name().map(|s| s.to_string_lossy().into_owned()).unwrap_or_default();
-                let mut n = 2;
-                loop {
-                    let cand = dir.join(file_name(&format!("{stem}_{n}")));
-                    if !cand.exists() && !taken.contains(&key(&cand)) {
-                        dest = cand;
-                        break;
-                    }
-                    n += 1;
-                }
-                warning = Some(t!("'{orig}' 이(가) 이미 있어 번호를 붙임", "'{orig}' exists, so a number was added"));
-            }
-            taken.insert(key(&dest));
+            let (dest, warning) = unique_dest(dir, stem, &ext, &it.path, &mut taken);
             plan.ops.push(Op { item: i, kind, src: it.path.clone(), dest, size: it.size, warning });
         };
 

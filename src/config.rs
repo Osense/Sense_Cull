@@ -42,6 +42,8 @@ pub struct Config {
     pub import_dest: Option<PathBuf>,
     pub import_backup: Option<PathBuf>,
     pub import_rule: String,
+    /// 내보내기 창 설정
+    pub export: crate::export::Opts,
 }
 
 impl Default for Config {
@@ -72,6 +74,7 @@ impl Default for Config {
             import_dest: None,
             import_backup: None,
             import_rule: "{년}-{월}-{일}".into(),
+            export: Default::default(),
         }
     }
 }
