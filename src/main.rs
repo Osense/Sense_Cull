@@ -13,6 +13,7 @@ mod loader;
 mod model;
 mod photo;
 mod scan;
+mod import;
 mod meta;
 mod scrub;
 mod theme;

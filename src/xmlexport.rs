@@ -3,10 +3,13 @@
 //! XML 파일 하나만 프리미어에서 `파일 > 가져오기` 하면
 //! - 고른 구간(인/아웃)을 순서대로 이어 붙인 **시퀀스**
 //! - 클립 마커(메모 포함)
+//! - 색 라벨(프리미어 라벨 색), 별점(코멘트), 원본 타임코드
+//! - 키워드가 있으면 키워드별 빈(bin)에 마스터 클립
 //!
 //! 가 만들어진다. 원본 영상은 XML 안의 경로로 프리미어가 직접 찾아 연결한다(프록시 불필요).
 
-use crate::model::{Marker, Range};
+use crate::meta::Timecode;
+use crate::model::{Label, Marker, Range};
 use crate::video::VideoInfo;
 use std::fmt::Write as _;
 use std::path::{Path, PathBuf};
@@ -17,6 +20,9 @@ pub struct Clip {
     pub ranges: Vec<Range>,
     pub markers: Vec<Marker>,
     pub rating: u8,
+    pub label: Option<Label>,
+    pub keywords: Vec<String>,
+    pub tc: Option<Timecode>,
 }
 
 /// 프레임 수 계산용 속도. 29.97 같은 NTSC 속도는 timebase 30 + ntsc TRUE 로 적는다.
@@ -49,7 +55,7 @@ pub fn clip_ranges(c: &Clip, whole: bool) -> Vec<Range> {
     let mut r: Vec<Range> = c.ranges.iter().copied().filter(|r| r.end > r.start).collect();
     r.sort_by(|a, b| a.start.total_cmp(&b.start));
     if r.is_empty() && whole {
-        r.push(Range { start: 0.0, end: c.info.duration });
+        r.push(Range { start: 0.0, end: c.info.duration, order: None });
     }
     r
 }
@@ -77,6 +83,95 @@ pub fn path_url(p: &Path) -> String {
     out
 }
 
+/// 러프컷 순서로 늘어놓은 (클립 번호, 구간). 순서를 정한 구간이 먼저, 나머지는 클립 순서(촬영 순) → 시작 시각.
+pub fn segments(clips: &[Clip], whole: bool) -> Vec<(usize, Range)> {
+    let mut v: Vec<(usize, Range)> = clips.iter().enumerate().flat_map(|(ci, c)| clip_ranges(c, whole).into_iter().map(move |r| (ci, r))).collect();
+    v.sort_by_key(|(_, r)| (r.order.is_none(), r.order.unwrap_or(0)));
+    v
+}
+
+fn file_name(c: &Clip) -> String {
+    c.path.file_name().map(|s| s.to_string_lossy().into_owned()).unwrap_or_default()
+}
+
+/// <file> 요소. 처음 나올 때만 전체를 쓰고 그다음부터는 id 만.
+fn file_xml(ci: usize, c: &Clip, defined: &mut [bool]) -> String {
+    let file_id = format!("file-{}", ci + 1);
+    if defined[ci] {
+        return format!("<file id=\"{file_id}\"/>");
+    }
+    defined[ci] = true;
+    let r = Rate::from_fps(c.info.fps);
+    let audio_media = if c.info.has_audio { "<audio><samplecharacteristics><depth>16</depth><samplerate>48000</samplerate></samplecharacteristics><channelcount>2</channelcount></audio>" } else { "" };
+    let tc = c.tc.map(|t| format!("<timecode>{}<string>{}</string><frame>{}</frame><displayformat>{}</displayformat></timecode>", r.xml(), t.string(0), t.frame, if t.drop { "DF" } else { "NDF" })).unwrap_or_default();
+    format!(
+        "<file id=\"{file_id}\"><name>{}</name><pathurl>{}</pathurl>{}<duration>{}</duration>{tc}<media><video><samplecharacteristics>{}<width>{}</width><height>{}</height><anamorphic>FALSE</anamorphic><pixelaspectratio>square</pixelaspectratio><fielddominance>none</fielddominance></samplecharacteristics></video>{audio_media}</media></file>",
+        esc(&file_name(c)),
+        esc(&path_url(&c.path)),
+        r.xml(),
+        r.frames(c.info.duration).max(1),
+        r.xml(),
+        c.info.width,
+        c.info.height
+    )
+}
+
+fn labels_xml(c: &Clip) -> String {
+    c.label.map(|l| format!("<labels><label2>{}</label2></labels>", l.premiere())).unwrap_or_default()
+}
+
+fn comment_xml(c: &Clip) -> String {
+    let mut parts = vec![];
+    if c.rating > 0 {
+        parts.push("★".repeat(c.rating as usize));
+    }
+    if !c.keywords.is_empty() {
+        parts.push(c.keywords.join(", "));
+    }
+    if parts.is_empty() { String::new() } else { format!("<comments><mastercomment1>{}</mastercomment1></comments>", esc(&parts.join("  "))) }
+}
+
+/// 키워드 빈: 클립은 첫 번째 키워드의 빈에 마스터 클립으로 들어간다.
+fn bins_xml(clips: &[Clip], defined: &mut [bool]) -> String {
+    let mut order: Vec<String> = vec![];
+    for c in clips {
+        if let Some(k) = c.keywords.first() {
+            if !order.contains(k) {
+                order.push(k.clone());
+            }
+        }
+    }
+    let mut x = String::new();
+    for k in order {
+        let mut kids = String::new();
+        for (ci, c) in clips.iter().enumerate() {
+            if c.keywords.first() != Some(&k) {
+                continue;
+            }
+            let r = Rate::from_fps(c.info.fps);
+            let total = r.frames(c.info.duration).max(1);
+            let name = esc(&file_name(c));
+            let master = format!("masterclip-{}", ci + 1);
+            let file = file_xml(ci, c, defined);
+            let audio = if c.info.has_audio {
+                format!("<audio><track><clipitem id=\"{master}-a\"><masterclipid>{master}</masterclipid><name>{name}</name>{}<file id=\"file-{}\"/><sourcetrack><mediatype>audio</mediatype><trackindex>1</trackindex></sourcetrack></clipitem></track></audio>", r.xml(), ci + 1)
+            } else {
+                String::new()
+            };
+            let _ = write!(
+                kids,
+                "<clip id=\"{master}\" explodedTracks=\"true\"><masterclipid>{master}</masterclipid><ismasterclip>TRUE</ismasterclip><duration>{total}</duration>{}<name>{name}</name>{}{}<media><video><track><clipitem id=\"{master}-v\"><masterclipid>{master}</masterclipid><name>{name}</name>{}{file}</clipitem></track></video>{audio}</media></clip>",
+                r.xml(),
+                labels_xml(c),
+                comment_xml(c),
+                r.xml()
+            );
+        }
+        let _ = write!(x, "<bin><name>{}</name><children>{kids}</children></bin>\n", esc(&k));
+    }
+    x
+}
+
 /// 시퀀스 XML 만들기. `whole` = 구간이 없는 클립은 통째로 넣기.
 pub fn build(seq_name: &str, clips: &[Clip], whole: bool) -> String {
     let first = clips.first().map(|c| c.info.clone()).unwrap_or_default();
@@ -87,78 +182,57 @@ pub fn build(seq_name: &str, clips: &[Clip], whole: bool) -> String {
     let mut t = 0i64; // 시퀀스 위 현재 위치(프레임)
     let mut n = 0usize; // clipitem 번호
     let mut defined = vec![false; clips.len()];
+    let bins = bins_xml(clips, &mut defined);
+    let segs = segments(clips, whole);
+    let multi: Vec<usize> = clips.iter().map(|c| clip_ranges(c, whole).len()).collect();
 
-    for (ci, c) in clips.iter().enumerate() {
-        let name = c.path.file_name().map(|s| s.to_string_lossy().into_owned()).unwrap_or_default();
+    for (ci, r) in segs {
+        let c = &clips[ci];
+        let name = file_name(c);
         let total = rate.frames(c.info.duration).max(1);
-        let crate_rate = Rate::from_fps(c.info.fps);
         let file_id = format!("file-{}", ci + 1);
         let master = format!("masterclip-{}", ci + 1);
-        for (ri, r) in clip_ranges(c, whole).iter().enumerate() {
-            let fin = rate.frames(r.start).min(total - 1);
-            let fout = rate.frames(r.end).clamp(fin + 1, total);
-            let len = fout - fin;
-            n += 1;
-            let (vid, aid) = (format!("clipitem-{}", 2 * n - 1), format!("clipitem-{}", 2 * n));
-            let file_xml = if defined[ci] {
-                format!("<file id=\"{file_id}\"/>")
-            } else {
-                defined[ci] = true;
-                let audio_media = if c.info.has_audio {
-                    "<audio><samplecharacteristics><depth>16</depth><samplerate>48000</samplerate></samplecharacteristics><channelcount>2</channelcount></audio>"
-                } else {
-                    ""
-                };
-                format!(
-                    "<file id=\"{file_id}\"><name>{}</name><pathurl>{}</pathurl>{}<duration>{}</duration><media><video><samplecharacteristics>{}<width>{}</width><height>{}</height><anamorphic>FALSE</anamorphic><pixelaspectratio>square</pixelaspectratio><fielddominance>none</fielddominance></samplecharacteristics></video>{audio_media}</media></file>",
-                    esc(&name),
-                    esc(&path_url(&c.path)),
-                    crate_rate.xml(),
-                    crate_rate.frames(c.info.duration).max(1),
-                    crate_rate.xml(),
-                    c.info.width,
-                    c.info.height
-                )
-            };
-            // 이 구간 안의 마커(원본 기준 프레임)
-            let mut markers = String::new();
-            for m in &c.markers {
-                if m.t >= r.start && m.t <= r.end {
-                    let label = if m.note.trim().is_empty() { "마커".to_string() } else { m.note.trim().to_string() };
-                    let _ = write!(markers, "<marker><name>{}</name><comment>{}</comment><in>{}</in><out>-1</out></marker>", esc(&label), esc(m.note.trim()), rate.frames(m.t));
-                }
+        // 같은 클립의 몇 번째 구간인지(시간 순)
+        let nth = clip_ranges(c, whole).iter().position(|x| x.start == r.start && x.end == r.end).unwrap_or(0) + 1;
+        let fin = rate.frames(r.start).min(total - 1);
+        let fout = rate.frames(r.end).clamp(fin + 1, total);
+        let len = fout - fin;
+        n += 1;
+        let (vid, aid) = (format!("clipitem-{}", 2 * n - 1), format!("clipitem-{}", 2 * n));
+        let file = file_xml(ci, c, &mut defined);
+        // 이 구간 안의 마커(원본 기준 프레임)
+        let mut markers = String::new();
+        for m in &c.markers {
+            if m.t >= r.start && m.t <= r.end {
+                let label = if m.note.trim().is_empty() { crate::i18n::tr("마커", "Marker").to_string() } else { m.note.trim().to_string() };
+                let _ = write!(markers, "<marker><name>{}</name><comment>{}</comment><in>{}</in><out>-1</out></marker>", esc(&label), esc(m.note.trim()), rate.frames(m.t));
             }
-            let mut comment = String::new();
-            if c.rating > 0 {
-                comment = format!("<comments><mastercomment1>{}</mastercomment1></comments>", "★".repeat(c.rating as usize));
-            }
-            let label = if clip_ranges(c, whole).len() > 1 { format!("{name} ({})", ri + 1) } else { name.clone() };
-            let links = if c.info.has_audio {
-                format!(
-                    "<link><linkclipref>{vid}</linkclipref><mediatype>video</mediatype><trackindex>1</trackindex><clipindex>{n}</clipindex></link><link><linkclipref>{aid}</linkclipref><mediatype>audio</mediatype><trackindex>1</trackindex><clipindex>{n}</clipindex><groupindex>1</groupindex></link>"
-                )
-            } else {
-                String::new()
-            };
-            let common = format!(
-                "<masterclipid>{master}</masterclipid><name>{}</name><enabled>TRUE</enabled><duration>{total}</duration>{}<start>{t}</start><end>{}</end><in>{fin}</in><out>{fout}</out>",
-                esc(&label),
-                rate.xml(),
-                t + len
-            );
-            let _ = write!(video, "<clipitem id=\"{vid}\">{common}{file_xml}{markers}{comment}{links}</clipitem>");
-            if c.info.has_audio {
-                let _ = write!(
-                    audio,
-                    "<clipitem id=\"{aid}\">{common}<file id=\"{file_id}\"/><sourcetrack><mediatype>audio</mediatype><trackindex>1</trackindex></sourcetrack>{links}</clipitem>"
-                );
-            }
-            t += len;
         }
+        let label = if multi[ci] > 1 { format!("{name} ({nth})") } else { name.clone() };
+        let links = if c.info.has_audio {
+            format!(
+                "<link><linkclipref>{vid}</linkclipref><mediatype>video</mediatype><trackindex>1</trackindex><clipindex>{n}</clipindex></link><link><linkclipref>{aid}</linkclipref><mediatype>audio</mediatype><trackindex>1</trackindex><clipindex>{n}</clipindex><groupindex>1</groupindex></link>"
+            )
+        } else {
+            String::new()
+        };
+        let common = format!(
+            "<masterclipid>{master}</masterclipid><name>{}</name><enabled>TRUE</enabled><duration>{total}</duration>{}<start>{t}</start><end>{}</end><in>{fin}</in><out>{fout}</out>",
+            esc(&label),
+            rate.xml(),
+            t + len
+        );
+        let (lab, com) = (labels_xml(c), comment_xml(c));
+        let _ = write!(video, "<clipitem id=\"{vid}\">{common}{file}{markers}{com}{lab}{links}</clipitem>");
+        if c.info.has_audio {
+            let _ = write!(audio, "<clipitem id=\"{aid}\">{common}<file id=\"{file_id}\"/><sourcetrack><mediatype>audio</mediatype><trackindex>1</trackindex></sourcetrack>{lab}{links}</clipitem>");
+        }
+        t += len;
     }
 
     let mut x = String::new();
     x.push_str("<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<!DOCTYPE xmeml>\n<xmeml version=\"4\">\n");
+    x.push_str(&bins);
     let _ = write!(
         x,
         "<sequence id=\"sequence-1\"><name>{}</name><duration>{t}</duration>{}<timecode>{}<string>00:00:00:00</string><frame>0</frame><displayformat>NDF</displayformat></timecode><media><video><format><samplecharacteristics>{}<width>{sw}</width><height>{sh}</height><anamorphic>FALSE</anamorphic><pixelaspectratio>square</pixelaspectratio><fielddominance>none</fielddominance></samplecharacteristics></format><track>{video}</track></video><audio><numOutputChannels>2</numOutputChannels><format><samplecharacteristics><depth>16</depth><samplerate>48000</samplerate></samplecharacteristics></format><track premiereTrackType=\"Stereo\">{audio}</track></audio></media></sequence>\n",
@@ -184,9 +258,12 @@ mod tests {
         Clip {
             path: PathBuf::from(path),
             info: VideoInfo { duration: 20.0, fps: 29.97, width: 3840, height: 2160, has_audio: audio, ..Default::default() },
-            ranges: ranges.iter().map(|&(start, end)| Range { start, end }).collect(),
+            ranges: ranges.iter().map(|&(start, end)| Range { start, end, order: None }).collect(),
             markers: vec![Marker { t: 2.0, note: "웃음 <좋음>".into() }],
             rating: 4,
+            label: None,
+            keywords: vec![],
+            tc: None,
         }
     }
 
@@ -222,6 +299,29 @@ mod tests {
         assert!(x.contains("premiereTrackType=\"Stereo\""));
         assert_eq!(count(&clips, false), 2);
         assert!(x.starts_with("<?xml"));
+        assert!(!x.contains("<bin>"));
+    }
+
+    #[test]
+    fn order_labels_bins() {
+        let mut clips = vec![clip("D:\\a.MP4", &[(1.0, 3.0), (5.0, 6.0)], true), clip("D:\\b.MP4", &[(0.0, 1.0)], false)];
+        // 러프컷: b 를 맨 앞, a 의 두 번째 구간을 그다음
+        clips[1].ranges[0].order = Some(0);
+        clips[0].ranges[1].order = Some(1);
+        clips[0].label = Some(Label::Red);
+        clips[0].keywords = vec!["인터뷰".into(), "실내".into()];
+        clips[1].tc = Some(Timecode { frame: 30 * 3600, fps: 30, drop: false });
+        let segs = segments(&clips, false);
+        assert_eq!(segs.iter().map(|(c, r)| (*c, r.start)).collect::<Vec<_>>(), vec![(1, 0.0), (0, 5.0), (0, 1.0)]);
+        let x = build("s", &clips, false);
+        assert!(x.contains("<start>0</start><end>30</end><in>0</in><out>30</out>"), "{x}");
+        assert!(x.contains("<label2>Rose</label2>"));
+        // 빈은 시퀀스보다 먼저, 파일 정의는 빈에서
+        let bin = x.find("<bin><name>인터뷰</name>").unwrap();
+        assert!(bin < x.find("<sequence").unwrap());
+        assert!(x[bin..].find("<pathurl>").unwrap() < x[bin..].find("</bin>").unwrap());
+        assert_eq!(x.matches("<pathurl>").count(), 2);
+        assert!(x.contains("<string>01:00:00:00</string>"));
     }
 }
 
@@ -235,11 +335,17 @@ mod dump {
         let mk = |path: &str, r: &[(f64, f64)], a: bool| super::Clip {
             path: path.into(),
             info: crate::video::VideoInfo { duration: 12.012, fps: 29.97002997, width: 3840, height: 2160, has_audio: a, ..Default::default() },
-            ranges: r.iter().map(|&(start, end)| crate::model::Range { start, end }).collect(),
+            ranges: r.iter().map(|&(start, end)| crate::model::Range { start, end, order: None }).collect(),
             markers: vec![crate::model::Marker { t: 2.0, note: "좋은 표정".into() }],
             rating: 4,
+            label: Some(crate::model::Label::Green),
+            keywords: vec!["인터뷰".into()],
+            tc: Some(crate::meta::Timecode { frame: 14 * 3600 * 30, fps: 30, drop: false }),
         };
-        let clips = vec![mk("D:\\촬영\\P1000101.MP4", &[(1.0, 3.0), (5.0, 6.5)], true), mk("D:\\촬영\\P1000102.MP4", &[], true)];
+        let mut clips = vec![mk("D:\\촬영\\P1000101.MP4", &[(1.0, 3.0), (5.0, 6.5)], true), mk("D:\\촬영\\P1000102.MP4", &[], true)];
+        clips[1].keywords = vec!["B롤".into()];
+        clips[1].label = None;
+        clips[0].ranges[1].order = Some(0);
         std::fs::write(p, super::build("쎈스컬 셀렉", &clips, true)).unwrap();
     }
 }
