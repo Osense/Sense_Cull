@@ -7,38 +7,74 @@ use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 
-/// 이름 규칙에서 쓸 수 있는 태그 (태그, 설명). 영어 화면에서는 영어 태그를 보여 준다(둘 다 동작).
-pub fn tags() -> Vec<(&'static str, &'static str)> {
+/// 이름 규칙 태그 묶음: (묶음 이름, [(태그, 예시)]). 영어 화면에서는 영어 태그를 보여 준다(둘 다 동작).
+pub fn tag_groups() -> Vec<(&'static str, Vec<(&'static str, &'static str)>)> {
     use crate::i18n::tr;
-    if crate::i18n::en() {
-        vec![
-            ("{date}", "20261128"),
-            ("{time}", "143005"),
-            ("{folder}", tr("상위 폴더 이름", "Parent folder name")),
-            ("{name}", "P1000123"),
-            ("{rating}", "0~5"),
-            ("{seq}", tr("001 (순서대로)", "001 (sequence)")),
-            ("{seq:4}", tr("0001 (자릿수 지정)", "0001 (digits)")),
-            ("{type}", tr("사진/RAW/영상", "photo / RAW / video")),
-        ]
-    } else {
-        vec![
-            ("{촬영일}", "20261128"),
-            ("{촬영시간}", "143005"),
-            ("{폴더명}", "상위 폴더 이름"),
-            ("{원본이름}", "P1000123"),
-            ("{별점}", "0~5"),
-            ("{번호}", "001 (순서대로)"),
-            ("{번호:4}", "0001 (자릿수 지정)"),
-            ("{종류}", "사진/RAW/영상"),
-        ]
-    }
+    let en = crate::i18n::en();
+    // (한국어 태그, 영어 태그, 예시)
+    let g = |v: &[(&'static str, &'static str, &'static str)]| v.iter().map(|&(k, e, ex)| (if en { e } else { k }, ex)).collect::<Vec<_>>();
+    vec![
+        (
+            tr("촬영 날짜·시간", "Date & time"),
+            g(&[
+                ("{촬영일}", "{date}", "20261128"),
+                ("{촬영시간}", "{time}", "143005"),
+                ("{년}", "{year}", "2026"),
+                ("{월}", "{month}", "11"),
+                ("{일}", "{day}", "28"),
+                ("{시}", "{hour}", "14"),
+                ("{분}", "{minute}", "30"),
+                ("{초}", "{second}", "05"),
+            ]),
+        ),
+        (
+            tr("카메라·촬영 정보", "Camera & shot"),
+            g(&[
+                ("{카메라}", "{camera}", "DC-S5M2X"),
+                ("{제조사}", "{make}", "Panasonic"),
+                ("{렌즈}", "{lens}", "LUMIX S 20-60"),
+                ("{ISO}", "{iso}", "800"),
+                ("{셔터}", "{shutter}", "1-250"),
+                ("{조리개}", "{aperture}", "F2.8"),
+                ("{초점거리}", "{focal}", "35mm"),
+                ("{해상도}", "{res}", "3840x2160"),
+                ("{fps}", "{fps}", "59.94p"),
+                ("{코덱}", "{codec}", "H264"),
+            ]),
+        ),
+        (
+            tr("파일·표시", "File & marks"),
+            g(&[
+                ("{원본이름}", "{name}", "P1000123"),
+                ("{폴더명}", "{folder}", tr("상위 폴더", "parent folder")),
+                ("{별점}", "{rating}", "0~5"),
+                ("{종류}", "{type}", tr("사진/RAW/영상", "photo/RAW/video")),
+                ("{번호}", "{seq}", "001"),
+                ("{번호:4}", "{seq:4}", "0001"),
+            ]),
+        ),
+    ]
 }
 
 /// 영어 태그 → 한국어 태그
 const ALIASES: &[(&str, &str)] = &[
     ("{date}", "{촬영일}"),
     ("{time}", "{촬영시간}"),
+    ("{year}", "{년}"),
+    ("{month}", "{월}"),
+    ("{day}", "{일}"),
+    ("{hour}", "{시}"),
+    ("{minute}", "{분}"),
+    ("{second}", "{초}"),
+    ("{camera}", "{카메라}"),
+    ("{make}", "{제조사}"),
+    ("{lens}", "{렌즈}"),
+    ("{iso}", "{ISO}"),
+    ("{shutter}", "{셔터}"),
+    ("{aperture}", "{조리개}"),
+    ("{focal}", "{초점거리}"),
+    ("{res}", "{해상도}"),
+    ("{codec}", "{코덱}"),
     ("{folder}", "{폴더명}"),
     ("{name}", "{원본이름}"),
     ("{rating}", "{별점}"),
@@ -47,14 +83,37 @@ const ALIASES: &[(&str, &str)] = &[
     ("{seq:", "{번호:"),
 ];
 
+/// 영상의 해상도·fps·코덱 태그가 쓰였는지(MP4/MOV 가 아니면 따로 읽어야 해서)
+pub fn uses_tech_tags(rule: &str) -> bool {
+    ["{해상도}", "{res}", "{fps}", "{코덱}", "{codec}"].iter().any(|t| rule.contains(t))
+}
+
 pub fn render_rule(rule: &str, it: &MediaItem, seq: usize) -> String {
     let mut rule = rule.to_string();
     for (en, ko) in ALIASES {
         rule = rule.replace(en, ko);
     }
+    let c = &it.captured;
+    let m = &it.meta;
     let mut s = rule
-        .replace("{촬영일}", &it.captured.format("%Y%m%d").to_string())
-        .replace("{촬영시간}", &it.captured.format("%H%M%S").to_string())
+        .replace("{촬영일}", &c.format("%Y%m%d").to_string())
+        .replace("{촬영시간}", &c.format("%H%M%S").to_string())
+        .replace("{년}", &c.format("%Y").to_string())
+        .replace("{월}", &c.format("%m").to_string())
+        .replace("{일}", &c.format("%d").to_string())
+        .replace("{시}", &c.format("%H").to_string())
+        .replace("{분}", &c.format("%M").to_string())
+        .replace("{초}", &c.format("%S").to_string())
+        .replace("{카메라}", &m.model)
+        .replace("{제조사}", &m.make)
+        .replace("{렌즈}", &m.lens.replace('/', "-"))
+        .replace("{ISO}", &m.iso.map(|i| i.to_string()).unwrap_or_default())
+        .replace("{셔터}", &m.shutter_str())
+        .replace("{조리개}", &m.aperture_str())
+        .replace("{초점거리}", &m.focal_str())
+        .replace("{해상도}", &m.res_str())
+        .replace("{fps}", &m.fps_str())
+        .replace("{코덱}", &m.codec)
         .replace("{폴더명}", &it.folder_name())
         .replace("{원본이름}", &it.stem())
         .replace("{별점}", &it.marks.rating.to_string())
@@ -66,7 +125,20 @@ pub fn render_rule(rule: &str, it: &MediaItem, seq: usize) -> String {
         let n: usize = s[i + "{번호:".len()..i + j].parse().unwrap_or(3).clamp(1, 8);
         s.replace_range(i..i + j + 1, &format!("{seq:0n$}"));
     }
-    sanitize(&s)
+    tidy_empty(&sanitize(&s))
+}
+
+/// 정보가 없어 빈 태그가 생기면 남는 "__", "--" 를 정리
+fn tidy_empty(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    for ch in s.chars() {
+        if matches!(ch, '_' | '-' | ' ') && out.ends_with(ch) {
+            continue;
+        }
+        out.push(ch);
+    }
+    let t = out.trim_matches(|c| matches!(c, '_' | '-' | ' ')).to_string();
+    if t.is_empty() { s.to_string() } else { t }
 }
 
 /// 윈도우에서 못 쓰는 문자 제거
@@ -405,6 +477,7 @@ mod tests {
             size: 10,
             captured: chrono::NaiveDate::from_ymd_opt(2026, 11, 28).unwrap().and_hms_opt(14, 30, 5).unwrap(),
             captured_from_exif: true,
+            meta: crate::meta::Meta { make: "Panasonic".into(), model: "DC-S5M2X".into(), fps: 59.94, ..Default::default() },
             marks: Marks::default(),
             saved_marks: Marks::default(),
         }
@@ -416,6 +489,9 @@ mod tests {
         it.marks.rating = 4;
         assert_eq!(render_rule("{촬영일}_{폴더명}_{별점}_{번호}", &it, 7), "20261128_여행_4_007");
         assert_eq!(render_rule("{원본이름}-{번호:2}", &it, 3), "P100-03");
+        assert_eq!(render_rule("{년}-{월}-{일}_{시}{분}_{카메라}_{fps}", &it, 1), "2026-11-28_1430_DC-S5M2X_59.94p");
+        assert_eq!(render_rule("{year}{month}{day}_{camera}_{lens}_{iso}", &it, 1), "20261128_DC-S5M2X");
+        assert_eq!(render_rule("{렌즈}_{원본이름}", &it, 1), "P100");
     }
 
     #[test]

@@ -92,6 +92,8 @@ pub struct MediaItem {
     /// 촬영 시각(EXIF 우선, 없으면 수정 시각). 정렬 기준.
     pub captured: chrono::NaiveDateTime,
     pub captured_from_exif: bool,
+    /// 카메라·렌즈·노출·해상도 등 (이름 규칙 태그와 정보 패널용)
+    pub meta: crate::meta::Meta,
     pub marks: Marks,
     /// 디스크에 이미 있던 XMP 사이드카에서 읽은 값과 같은지(변경 여부 판단용)
     pub saved_marks: Marks,
