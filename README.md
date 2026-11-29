@@ -7,22 +7,32 @@
 
 | 후보 | 실행 파일 크기 | 메모리 | 판단 |
 |---|---|---|---|
-| **Rust + egui (선택)** | **약 6MB, 단일 exe** | 수십 MB | 설치 없음, 런타임 없음, 윈도우/맥 같은 코드 |
+| **Rust + egui (선택)** | **약 6MB (ffmpeg 포함 약 20MB), 단일 exe** | 수십 MB | 설치 없음, 런타임 없음, 윈도우/맥 같은 코드 |
 | Rust + Tauri | 3~10MB | WebView2 때문에 100MB+ | 화면은 웹 기술. 4K 프레임을 웹뷰로 넘기는 비용이 큼 |
 | Electron | 100MB+ | 수백 MB | 가장 무거움 |
 | C# WPF/WinUI | 작지만 .NET 런타임 필요 | 보통 | 맥으로 옮기기 어려움 |
 | Qt (C++) | 30MB+ (DLL 포함) | 보통 | 무겁고 빌드·배포 복잡 |
 
 - 실행 파일은 윈도우 기본 DLL만 씁니다(추가 설치 불필요). 한글 글꼴도 넣지 않고 윈도우의 맑은 고딕을 불러와 용량을 아꼈습니다.
+- 프로그램 자체는 약 6MB, 영상용 ffmpeg 를 넣어도 exe 하나 약 20MB 입니다.
 - 같은 코드로 macOS 빌드가 됩니다(GitHub Actions 에서 맥 컴파일도 확인).
 
 ## 실행
 
-1. `sense_cull.exe` 를 아무 폴더에 둡니다.
-2. 영상을 보려면 **ffmpeg** 가 필요합니다. `ffmpeg.exe`, `ffprobe.exe` 를 exe 옆(또는 `ffmpeg\bin\` 아래)에 두거나 PATH 에 넣으세요.
-   - 예: https://www.gyan.dev/ffmpeg/builds/ 의 *essentials* 빌드
-   - 사진만 볼 때는 없어도 됩니다.
-3. 실행 → 왼쪽 `폴더 열기` 또는 트리에서 폴더 클릭. (명령줄로 `sense_cull.exe D:\촬영\1128` 처럼 폴더를 넘겨도 됩니다.)
+1. `sense_cull.exe` 하나만 아무 폴더에 두고 실행합니다. **설치도, ffmpeg 따로 받기도 필요 없습니다.**
+   - 영상 디코딩용 ffmpeg 가 exe 안에 들어 있고(전체 약 20MB), 첫 실행 때 앱 캐시 폴더에 한 번 풀어서 씁니다.
+   - 다른 ffmpeg 를 쓰고 싶으면 `ffmpeg.exe`, `ffprobe.exe` 를 exe 옆에 두면 그게 우선입니다.
+2. 왼쪽 `폴더 열기` 또는 트리에서 폴더 클릭. (명령줄로 `sense_cull.exe D:\촬영\1128` 처럼 폴더를 넘겨도 됩니다.)
+
+### 지원 영상 형식
+
+내장 ffmpeg 는 **디코더와 컨테이너를 전부** 켜고, 프레임 뽑기에 필요 없는 인코더·네트워크 기능만 뺐습니다.
+
+- 코덱: H.264(4:2:0/4:2:2, 8/10bit), H.265/HEVC(10bit 포함), ProRes, DNxHD/DNxHR, AV1(dav1d), MPEG-2, MPEG-4, MJPEG, VP8/VP9, Cineform 등
+- 컨테이너: MP4, MOV, MXF, MTS/M2TS(AVCHD), MKV, WebM, AVI, MPG 등
+- 예외: BRAW, R3D 같은 카메라 RAW 영상은 미지원.
+
+ffmpeg 는 LGPL 구성(+ AV1 용 dav1d, BSD)으로 빌드하며 라이선스 전문(`FFMPEG-LICENSE.txt`)을 함께 배포합니다. 빌드 스크립트: `scripts/build-ffmpeg.sh`
 
 설정과 "아직 적용 안 한 표시"는 `%APPDATA%\Osense\SenseCull\` 에, 썸네일 캐시는 `%LOCALAPPDATA%\Osense\SenseCull\cache\` 에 저장됩니다. **촬영 폴더에는 '적용하기' 전까지 아무것도 쓰지 않습니다.**
 
@@ -88,7 +98,7 @@ RTX 3070 의 NVDEC 는 H.264 4:2:2 를 지원하지 않고, i5-10400F 는 내장
 
 ## 초안이라 아직 안 된 것 (다음 단계)
 
-- **영상 디코딩 속도**: 지금은 프레임마다 ffmpeg 프로세스를 새로 띄웁니다(테스트 환경에서 4K 키프레임 1장에 약 0.4초). 다음 단계에서 libav 를 직접 붙여 디코더를 열어 둔 채 탐색하면 훨씬 빨라지고, 필요한 디코더만 넣은 작은 ffmpeg 로 전체 용량도 줄일 수 있습니다.
+- **영상 디코딩 속도**: 지금은 프레임마다 내장 ffmpeg 프로세스를 새로 띄웁니다(테스트 환경에서 4K 키프레임 1장에 약 0.4초). 다음 단계에서 libav 를 직접 붙여 디코더를 열어 둔 채 탐색하면 훨씬 빨라집니다.
 - **실시간 재생/소리 없음**: Space·L 은 키프레임을 넘겨 보는 셔틀입니다. 정상 속도 재생과 오디오는 아직 없습니다.
 - **프록시 생성** 없음.
 - **영상 촬영 시각**: 지금은 파일 수정 시각으로 정렬합니다(사진은 EXIF). 영상 메타데이터의 기록 시각은 정보 패널에만 보입니다.
@@ -103,7 +113,15 @@ cargo run --release -- "D:\촬영\폴더"
 cargo test
 ```
 
-윈도우 exe 는 GitHub Actions(`build` 워크플로)에서 만들어져 Artifacts 로 받을 수 있습니다.
-리눅스에서 교차 빌드: `cargo build --release --target x86_64-pc-windows-gnu` (mingw-w64 필요)
+배포용 윈도우 exe(ffmpeg 내장)는 GitHub Actions `build` 워크플로의 `package-windows` 작업에서 만들어져 Artifacts(`sense_cull-windows`)로 받을 수 있습니다.
+
+직접 만들 때(리눅스, mingw-w64·nasm·meson·ninja·pkg-config 필요):
+
+```
+scripts/build-ffmpeg.sh windows ffmpeg-win
+SENSE_CULL_FFMPEG_DIR=$PWD/ffmpeg-win cargo build --release --target x86_64-pc-windows-gnu
+```
+
+`SENSE_CULL_FFMPEG_DIR` 없이 빌드하면 ffmpeg 를 넣지 않고(개발용) exe 옆이나 PATH 의 ffmpeg 를 씁니다.
 
 코드 구성: `app.rs`(화면·단축키) · `loader.rs`(백그라운드 디코딩) · `video.rs`(ffmpeg) · `photo.rs`(사진/RAW 미리보기) · `scan.rs`(폴더 스캔) · `apply.rs`(적용 계획·실행) · `xmp.rs` · `config.rs`

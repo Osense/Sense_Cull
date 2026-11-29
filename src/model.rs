@@ -18,7 +18,7 @@ impl Kind {
         Some(match ext.as_str() {
             "jpg" | "jpeg" | "png" => Kind::Photo,
             "rw2" | "raw" | "dng" | "cr2" | "cr3" | "nef" | "arw" | "orf" | "raf" => Kind::Raw,
-            "mp4" | "mov" | "mts" | "m2ts" | "mxf" | "avi" | "mkv" => Kind::Video,
+            "mp4" | "mov" | "m4v" | "mts" | "m2ts" | "ts" | "mxf" | "avi" | "mkv" | "webm" | "mpg" | "mpeg" | "vob" | "3gp" | "wmv" | "flv" | "dv" => Kind::Video,
             _ => return None,
         })
     }

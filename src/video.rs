@@ -32,7 +32,16 @@ impl VideoInfo {
     }
 }
 
-/// ffmpeg 위치: 실행 파일 옆 → 실행 파일 옆 ffmpeg/bin → PATH
+mod embedded {
+    include!(concat!(env!("OUT_DIR"), "/embedded_ffmpeg.rs"));
+}
+
+/// exe 안에 ffmpeg 가 들어 있는지
+pub fn is_embedded() -> bool {
+    embedded::FFMPEG.is_some() && embedded::FFPROBE.is_some()
+}
+
+/// ffmpeg 위치: 실행 파일 옆(사용자가 직접 둔 것) → exe 에 내장된 것 → PATH
 pub fn tool(name: &str) -> PathBuf {
     let exe_name = if cfg!(windows) { format!("{name}.exe") } else { name.to_string() };
     if let Ok(me) = std::env::current_exe() {
@@ -44,7 +53,48 @@ pub fn tool(name: &str) -> PathBuf {
             }
         }
     }
+    if let Some(p) = extracted(name, &exe_name) {
+        return p;
+    }
     PathBuf::from(exe_name)
+}
+
+/// 내장 ffmpeg 를 처음 한 번만 앱 캐시 폴더에 풀어 둔다.
+fn extracted(name: &str, exe_name: &str) -> Option<PathBuf> {
+    static FF: OnceLock<Option<PathBuf>> = OnceLock::new();
+    static PROBE: OnceLock<Option<PathBuf>> = OnceLock::new();
+    let (cell, data) = match name {
+        "ffmpeg" => (&FF, embedded::FFMPEG),
+        "ffprobe" => (&PROBE, embedded::FFPROBE),
+        _ => return None,
+    };
+    cell.get_or_init(|| {
+        let (packed, raw_len) = data?;
+        let dirs = directories::ProjectDirs::from("", "Osense", "SenseCull")?;
+        let dir = dirs.cache_dir().join("ffmpeg").join(format!("{}-{}-{}", env!("CARGO_PKG_VERSION"), packed.len(), raw_len));
+        let path = dir.join(exe_name);
+        if std::fs::metadata(&path).is_ok_and(|m| m.len() == raw_len as u64) {
+            return Some(path);
+        }
+        std::fs::create_dir_all(&dir).ok()?;
+        let raw = miniz_oxide::inflate::decompress_to_vec(packed).ok()?;
+        let tmp = dir.join(format!("{exe_name}.part{}", std::process::id()));
+        std::fs::write(&tmp, &raw).ok()?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&tmp, std::fs::Permissions::from_mode(0o755)).ok()?;
+        }
+        if std::fs::rename(&tmp, &path).is_err() {
+            let _ = std::fs::remove_file(&tmp);
+            // 다른 프로세스가 먼저 풀었으면 그걸 쓴다
+            if !std::fs::metadata(&path).is_ok_and(|m| m.len() == raw_len as u64) {
+                return None;
+            }
+        }
+        Some(path)
+    })
+    .clone()
 }
 
 pub fn ffmpeg_available() -> bool {

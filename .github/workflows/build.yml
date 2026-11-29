@@ -7,24 +7,59 @@ on:
   workflow_dispatch:
 
 jobs:
-  windows:
+  test-windows:
     runs-on: windows-latest
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
       - uses: Swatinem/rust-cache@v2
       - run: cargo test --release
-      - run: cargo build --release
+
+  # 배포용 윈도우 exe: ffmpeg 를 교차 빌드해서 exe 안에 넣는다
+  package-windows:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - run: sudo apt-get update && sudo apt-get install -y mingw-w64 nasm meson ninja-build pkg-config
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: x86_64-pc-windows-gnu
+      - uses: Swatinem/rust-cache@v2
+      - id: ffcache
+        uses: actions/cache@v4
+        with:
+          path: ffmpeg-win
+          key: ffmpeg-win-${{ hashFiles('scripts/build-ffmpeg.sh') }}
+      - if: steps.ffcache.outputs.cache-hit != 'true'
+        run: scripts/build-ffmpeg.sh windows ffmpeg-win
+      - run: cargo build --release --target x86_64-pc-windows-gnu
+        env:
+          SENSE_CULL_FFMPEG_DIR: ${{ github.workspace }}/ffmpeg-win
+      - run: |
+          mkdir dist
+          cp target/x86_64-pc-windows-gnu/release/sense_cull.exe dist/
+          cp ffmpeg-win/FFMPEG-LICENSE.txt dist/
+          ls -la dist
       - uses: actions/upload-artifact@v4
         with:
           name: sense_cull-windows
-          path: target/release/sense_cull.exe
+          path: dist/
 
+  # 맥: 나중을 위해 ffmpeg 내장 빌드가 깨지지 않는지 확인
   macos:
-    # 나중에 맥 버전을 위해 컴파일이 깨지지 않는지만 확인
     runs-on: macos-latest
     steps:
       - uses: actions/checkout@v4
+      - run: brew install nasm meson ninja pkg-config
       - uses: dtolnay/rust-toolchain@stable
       - uses: Swatinem/rust-cache@v2
+      - id: ffcache
+        uses: actions/cache@v4
+        with:
+          path: ffmpeg-mac
+          key: ffmpeg-mac-${{ runner.arch }}-${{ hashFiles('scripts/build-ffmpeg.sh') }}
+      - if: steps.ffcache.outputs.cache-hit != 'true'
+        run: scripts/build-ffmpeg.sh native ffmpeg-mac
       - run: cargo build --release
+        env:
+          SENSE_CULL_FFMPEG_DIR: ${{ github.workspace }}/ffmpeg-mac

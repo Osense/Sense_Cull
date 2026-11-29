@@ -139,7 +139,11 @@ impl App {
             cfg,
         };
         if !app.ffmpeg_ok {
-            app.status = "ffmpeg 를 찾지 못했습니다. 영상 미리보기를 쓰려면 ffmpeg.exe·ffprobe.exe 를 프로그램 옆에 두세요.".into();
+            app.status = if video::is_embedded() {
+                "내장 ffmpeg 를 실행하지 못했습니다. 백신 프로그램이 앱 캐시 폴더의 ffmpeg.exe 를 막았는지 확인하세요.".into()
+            } else {
+                "ffmpeg 를 찾지 못했습니다. 영상 미리보기를 쓰려면 ffmpeg.exe·ffprobe.exe 를 프로그램 옆에 두세요.".into()
+            };
         }
         // 명령줄 인자로 폴더를 받으면 그걸, 아니면 마지막 폴더
         let arg = std::env::args().nth(1).map(PathBuf::from).filter(|p| p.is_dir());
