@@ -18,6 +18,9 @@ const ACCENT: Color32 = Color32::from_rgb(255, 196, 0);
 const PICK: Color32 = Color32::from_rgb(80, 200, 120);
 const REJECT: Color32 = Color32::from_rgb(230, 80, 80);
 const MOVE: Color32 = Color32::from_rgb(90, 160, 255);
+const RANGE_IN: Color32 = Color32::from_rgb(70, 170, 255);
+const RANGE_FILL: Color32 = Color32::from_rgba_premultiplied(20, 50, 80, 70);
+const MARKER: Color32 = Color32::from_rgb(120, 220, 120);
 const COPY: Color32 = Color32::from_rgb(190, 130, 255);
 
 #[derive(Default)]
@@ -45,6 +48,8 @@ struct VideoState {
     tex_t: f64,
     dragging: bool,
     err: Option<String>,
+    /// I 로 찍어 둔 시작점(O 를 누르면 구간이 된다)
+    mark_in: Option<f64>,
 }
 
 enum ApplyStage {
@@ -86,6 +91,9 @@ pub struct App {
     grade_dirty: bool,
     grade_err: Option<String>,
     show_grade: bool,
+    show_xml: bool,
+    xml_whole: bool,
+    xml_msg: Option<(bool, String)>,
 
     undo: Vec<Vec<(usize, Marks)>>,
     pending: HashMap<String, Marks>,
@@ -143,6 +151,9 @@ impl App {
             grade_dirty: true,
             grade_err: None,
             show_grade: false,
+            show_xml: false,
+            xml_whole: true,
+            xml_msg: None,
             undo: vec![],
             pending,
             pending_dirty: None,
@@ -489,11 +500,15 @@ impl App {
                 Key::T if modifiers.is_none() => self.toggle_grade(0),
                 Key::Y if modifiers.is_none() => self.toggle_grade(1),
                 Key::B if modifiers.is_none() => self.toggle_grade(2),
-                Key::M if modifiers.is_none() => {
+                Key::M if modifiers.shift_only() => {
                     let m = !self.player.muted();
                     self.player.set_muted(m);
-                    self.status = if m { "음소거".into() } else { "소리 켬".into() };
+                    self.status = if m { "음소거 (Shift+M)".into() } else { "소리 켬".into() };
                 }
+                Key::I if modifiers.is_none() => self.mark_in(),
+                Key::O if modifiers.is_none() => self.mark_out(),
+                Key::M if modifiers.is_none() => self.add_marker(),
+                Key::X if modifiers.command && modifiers.shift => self.clear_ranges(),
                 Key::Comma | Key::Period => {
                     let step = if mods.shift { 1.0 } else { self.cur_info().map(|i| i.frame_dur()).unwrap_or(1.0 / 30.0) };
                     self.vs.shuttle = 0.0;
@@ -503,6 +518,230 @@ impl App {
                 _ => {}
             }
         }
+    }
+
+    // ───────────────────────── 인/아웃 구간 · 마커 ─────────────────────────
+
+    fn cur_video(&self) -> Option<usize> {
+        self.cur_item().filter(|&i| self.items[i].kind.is_video())
+    }
+
+    fn mark_in(&mut self) {
+        if self.cur_video().is_some() {
+            self.vs.mark_in = Some(self.vs.pos);
+            self.status = format!("시작점 {} — 끝낼 곳에서 O", fmt_time(self.vs.pos));
+        }
+    }
+
+    fn mark_out(&mut self) {
+        let Some(i) = self.cur_video() else { return };
+        let out = self.vs.pos;
+        // I 없이 O 만 누르면 앞 구간 끝(없으면 처음)부터
+        let start = self.vs.mark_in.take().unwrap_or_else(|| self.items[i].marks.ranges.iter().map(|r| r.end).filter(|&e| e < out).fold(0.0, f64::max));
+        let (a, b) = if start <= out { (start, out) } else { (out, start) };
+        if b - a < 0.04 {
+            self.status = "구간이 너무 짧습니다".into();
+            return;
+        }
+        self.edit_marks(&[i], |m| {
+            m.ranges.push(crate::model::Range { start: a, end: b });
+            m.ranges.sort_by(|x, y| x.start.total_cmp(&y.start));
+        });
+        self.status = format!("구간 추가 {} ~ {} ({:.1}초)", fmt_time(a), fmt_time(b), b - a);
+    }
+
+    fn add_marker(&mut self) {
+        let Some(i) = self.cur_video() else { return };
+        let t = self.vs.pos;
+        self.edit_marks(&[i], |m| {
+            m.markers.push(crate::model::Marker { t, note: String::new() });
+            m.markers.sort_by(|x, y| x.t.total_cmp(&y.t));
+        });
+        self.status = format!("마커 {} — 오른쪽에서 메모를 쓸 수 있어요", fmt_time(t));
+    }
+
+    fn clear_ranges(&mut self) {
+        let Some(i) = self.cur_video() else { return };
+        self.vs.mark_in = None;
+        self.edit_marks(&[i], |m| m.ranges.clear());
+        self.status = "이 클립의 구간을 모두 지웠습니다".into();
+    }
+
+    /// 오른쪽 패널: 구간·마커 목록
+    fn ranges_panel(&mut self, ui: &mut egui::Ui, i: usize) {
+        let m = self.items[i].marks.clone();
+        ui.horizontal(|ui| {
+            ui.strong(format!("구간 {}개", m.ranges.len()));
+            ui.small("I 시작 · O 끝 · M 마커").on_hover_text("고른 구간은 'XML 내보내기'로 프리미어·다빈치 시퀀스가 됩니다.\nCtrl+Shift+X: 이 클립 구간 모두 지우기");
+        });
+        if let Some(t) = self.vs.mark_in {
+            ui.colored_label(RANGE_IN, format!("시작점 {} (O 를 누르면 구간 완성)", fmt_time(t)));
+        }
+        let mut del_r = None;
+        for (k, r) in m.ranges.iter().enumerate() {
+            ui.horizontal(|ui| {
+                if ui.link(format!("{}. {} ~ {}", k + 1, fmt_time(r.start), fmt_time(r.end))).on_hover_text("클릭하면 시작점으로 이동").clicked() {
+                    self.vs.pos = r.start;
+                    self.vs.shuttle = 0.0;
+                }
+                ui.weak(format!("{:.1}초", r.end - r.start));
+                if ui.small_button("삭제").clicked() {
+                    del_r = Some(k);
+                }
+            });
+        }
+        if let Some(k) = del_r {
+            self.edit_marks(&[i], |m| {
+                m.ranges.remove(k);
+            });
+        }
+        if !m.markers.is_empty() {
+            ui.strong(format!("마커 {}개", m.markers.len()));
+        }
+        let mut del_m = None;
+        let mut new_note = None;
+        for (k, mk) in m.markers.iter().enumerate() {
+            ui.horizontal(|ui| {
+                if ui.link(fmt_time(mk.t)).clicked() {
+                    self.vs.pos = mk.t;
+                    self.vs.shuttle = 0.0;
+                }
+                let mut note = mk.note.clone();
+                if ui.add(egui::TextEdit::singleline(&mut note).hint_text("메모").desired_width(120.0)).changed() {
+                    new_note = Some((k, note));
+                }
+                if ui.small_button("삭제").clicked() {
+                    del_m = Some(k);
+                }
+            });
+        }
+        if let Some((k, note)) = new_note {
+            // 글자 하나마다 되돌리기 기록을 남기지 않도록 직접 고친다
+            self.items[i].marks.markers[k].note = note;
+            self.sync_pending(i);
+        }
+        if let Some(k) = del_m {
+            self.edit_marks(&[i], |m| {
+                m.markers.remove(k);
+            });
+        }
+        ui.separator();
+    }
+
+    // ───────────────────────── XML 내보내기 ─────────────────────────
+
+    /// 지금 목록(화면 순서 = 촬영 시각 순)의 영상들로 클립 목록 만들기. 탈락은 뺀다.
+    fn xml_clips(&mut self, paths: &[PathBuf]) -> Vec<crate::xmlexport::Clip> {
+        let mut out = vec![];
+        let idxs: Vec<usize> = self.view.clone();
+        for i in idxs {
+            let it = &self.items[i];
+            if !it.kind.is_video() || it.marks.flag == Flag::Reject {
+                continue;
+            }
+            if it.marks.ranges.is_empty() && !(self.xml_whole && it.marks.flag == Flag::Pick) {
+                continue;
+            }
+            let info = match self.probes.get(&it.path) {
+                Some(Ok(v)) => v.clone(),
+                Some(Err(_)) => continue,
+                None => match video::probe(&it.path) {
+                    Ok(v) => {
+                        self.probes.insert(it.path.clone(), Ok(v.clone()));
+                        v
+                    }
+                    Err(e) => {
+                        self.probes.insert(it.path.clone(), Err(e));
+                        continue;
+                    }
+                },
+            };
+            let it = &self.items[i];
+            out.push(crate::xmlexport::Clip { path: paths[i].clone(), info, ranges: it.marks.ranges.clone(), markers: it.marks.markers.clone(), rating: it.marks.rating });
+        }
+        out
+    }
+
+    fn write_xml(&mut self, dest: &Path, paths: &[PathBuf]) -> Result<usize, String> {
+        let clips = self.xml_clips(paths);
+        let n = crate::xmlexport::count(&clips, self.xml_whole);
+        if n == 0 {
+            return Err("내보낼 구간이 없습니다. 영상에서 I(시작)·O(끝)로 구간을 고르거나, 채택(P)한 클립을 통째로 넣는 옵션을 켜세요.".into());
+        }
+        let name = dest.file_stem().map(|s| s.to_string_lossy().into_owned()).unwrap_or_else(|| "쎈스컬 셀렉".into());
+        std::fs::write(dest, crate::xmlexport::build(&name, &clips, self.xml_whole)).map_err(|e| format!("저장 실패: {e}"))?;
+        Ok(n)
+    }
+
+    /// 적용 직후: 최종 위치(사본 > 옮긴 곳 > 원래 자리)로 XML 만들기
+    fn xml_after_apply(&mut self, p: &Progress) -> String {
+        let mut paths: Vec<PathBuf> = self.items.iter().map(|it| it.path.clone()).collect();
+        for (i, np) in &p.moved {
+            paths[*i] = np.clone();
+        }
+        for (i, np) in &p.copied {
+            paths[*i] = np.clone();
+        }
+        // 저장 위치: 가장 많이 보낸 폴더, 없으면 지금 폴더
+        let mut dirs: HashMap<PathBuf, usize> = HashMap::new();
+        for (_, np) in p.copied.iter().chain(p.moved.iter()) {
+            if let Some(d) = np.parent() {
+                *dirs.entry(d.to_path_buf()).or_default() += 1;
+            }
+        }
+        let dir = dirs.into_iter().max_by_key(|(_, n)| *n).map(|(d, _)| d).or_else(|| self.folder.clone());
+        let Some(dir) = dir else { return String::new() };
+        let dest = dir.join(format!("쎈스컬_{}.xml", chrono::Local::now().format("%Y%m%d_%H%M%S")));
+        match self.write_xml(&dest, &paths) {
+            Ok(n) => format!(" · XML 저장(구간 {n}개): {}", dest.display()),
+            Err(e) => format!(" · XML 안 만듦: {e}"),
+        }
+    }
+
+    fn xml_window(&mut self, ctx: &egui::Context) {
+        let mut open = self.show_xml;
+        egui::Window::new("프리미어 · 다빈치로 보내기 (XML)").open(&mut open).resizable(false).default_width(420.0).show(ctx, |ui| {
+            ui.label("쎈스컬에서 고른 구간을 프리미어 프로·다빈치 리졸브 시퀀스로 보냅니다.");
+            ui.add_space(4.0);
+            egui::Grid::new("xmlhelp").num_columns(2).spacing([8.0, 4.0]).show(ui, |ui| {
+                for (n, t) in [
+                    ("1", "영상에서 I(시작)·O(끝)로 구간을 고릅니다. 한 클립에 여러 구간도 됩니다. M 은 마커."),
+                    ("2", "아래 'XML 저장'으로 파일 하나를 만듭니다."),
+                    ("3", "프리미어: 파일 > 가져오기 에서 그 XML 하나만 고르면 끝. 원본 영상은 자동으로 연결됩니다."),
+                    ("", "다빈치: 파일 > 가져오기 > 타임라인 에서 XML 을 고릅니다."),
+                ] {
+                    ui.strong(n);
+                    ui.label(t);
+                    ui.end_row();
+                }
+            });
+            ui.add_space(4.0);
+            ui.small("파일을 옮기거나 이름을 바꿀 예정이면, 여기 말고 '적용하기' 화면에서 'XML 도 같이 만들기'를 켜세요. 옮긴 뒤의 위치로 만들어 줍니다.");
+            ui.separator();
+            ui.checkbox(&mut self.xml_whole, "구간을 안 고른 채택(P) 클립은 통째로 넣기");
+            ui.small("순서: 지금 목록 순서(촬영 시각). 탈락(X) 클립은 빠집니다. 별점은 클립 설명에, 마커 메모는 마커로 들어갑니다.");
+            let paths: Vec<PathBuf> = self.items.iter().map(|it| it.path.clone()).collect();
+            let clips = self.xml_clips(&paths);
+            let n = crate::xmlexport::count(&clips, self.xml_whole);
+            ui.label(format!("들어갈 구간: {n}개 (클립 {}개)", clips.iter().filter(|c| !crate::xmlexport::clip_ranges(c, self.xml_whole).is_empty()).count()));
+            if ui.add_enabled(n > 0, egui::Button::new("XML 저장…")).clicked() {
+                let default_dir = self.folder.clone();
+                let mut dlg = rfd::FileDialog::new().add_filter("XML", &["xml"]).set_file_name(format!("쎈스컬_{}.xml", chrono::Local::now().format("%Y%m%d_%H%M")));
+                if let Some(d) = default_dir {
+                    dlg = dlg.set_directory(d);
+                }
+                if let Some(dest) = dlg.save_file() {
+                    self.xml_msg = Some(match self.write_xml(&dest, &paths) {
+                        Ok(n) => (true, format!("저장했습니다: {} (구간 {n}개). 프리미어에서 파일 > 가져오기로 여세요.", dest.display())),
+                        Err(e) => (false, e),
+                    });
+                }
+            }
+            if let Some((ok, m)) = &self.xml_msg {
+                ui.colored_label(if *ok { PICK } else { REJECT }, m);
+            }
+        });
+        self.show_xml = open;
     }
 
     // ───────────────────────── 모니터링 LUT·보정 ─────────────────────────
@@ -714,7 +953,7 @@ impl App {
     }
 
     fn pending_count(&self) -> usize {
-        self.items.iter().filter(|i| i.dirty()).count()
+        self.items.iter().filter(|i| i.marks.needs_apply(&i.saved_marks)).count()
     }
 
     // ───────────────────────── 화면 ─────────────────────────
@@ -749,6 +988,10 @@ impl App {
                 let btn = egui::Button::new(egui::RichText::new(format!("적용하기 ({n})")).strong()).fill(if n > 0 { Color32::from_rgb(70, 60, 10) } else { Color32::TRANSPARENT });
                 if ui.add_enabled(n > 0, btn).on_hover_text("Ctrl+Enter").clicked() {
                     self.open_apply();
+                }
+                if ui.button("XML 내보내기").on_hover_text("고른 구간(I/O)을 프리미어·다빈치 시퀀스로").clicked() {
+                    self.show_xml = !self.show_xml;
+                    self.xml_msg = None;
                 }
                 let lut_btn = egui::Button::new("LUT · 보정").fill(if self.grade_active { Color32::from_rgb(30, 55, 75) } else { Color32::TRANSPARENT });
                 if ui.add(lut_btn).on_hover_text("모니터링용 LUT·노출·대비 (원본에는 적용 안 됨)").clicked() {
@@ -1003,6 +1246,9 @@ impl App {
         ui.small("실제 이름은 '적용하기'에서 바뀝니다. 내보낼 때 규칙 이름도 쓸 수 있어요.");
         ui.separator();
 
+        if it.kind.is_video() {
+            self.ranges_panel(ui, i);
+        }
         // 예약된 작업
         ui.strong("예약된 작업");
         let m = self.items[i].marks.clone();
@@ -1257,6 +1503,22 @@ impl App {
 
         self.draw_wave(&painter, wave, &it.path, info.has_audio);
         painter.rect_filled(bar, 3.0, Color32::from_gray(45));
+        // 고른 구간·시작점·마커
+        let tx = |t: f64| bar.left() + (t / dur).clamp(0.0, 1.0) as f32 * bar.width();
+        for r in &it.marks.ranges {
+            let band = Rect::from_min_max(Pos2::new(tx(r.start), wave.top()), Pos2::new(tx(r.end).max(tx(r.start) + 2.0), bar.bottom()));
+            painter.rect_filled(band, 0.0, RANGE_FILL);
+            painter.rect_filled(Rect::from_min_max(Pos2::new(band.left(), bar.top()), Pos2::new(band.right(), bar.bottom())), 2.0, RANGE_IN);
+        }
+        if let Some(t) = self.vs.mark_in {
+            let x = tx(t);
+            painter.line_segment([Pos2::new(x, wave.top()), Pos2::new(x, bar.bottom())], Stroke::new(2.0, RANGE_IN));
+            painter.text(Pos2::new(x + 3.0, wave.top()), egui::Align2::LEFT_TOP, "IN", egui::FontId::proportional(10.0), RANGE_IN);
+        }
+        for mk in &it.marks.markers {
+            let x = tx(mk.t);
+            painter.add(egui::Shape::convex_polygon(vec![Pos2::new(x - 5.0, wave.top() - 7.0), Pos2::new(x + 5.0, wave.top() - 7.0), Pos2::new(x, wave.top() - 1.0)], MARKER, Stroke::NONE));
+        }
         let x = bar.left() + (self.vs.pos / dur) as f32 * bar.width();
         painter.line_segment([Pos2::new(x, wave.top()), Pos2::new(x, wave.bottom())], Stroke::new(1.0, ACCENT));
         painter.rect_filled(Rect::from_min_max(bar.min, Pos2::new(x, bar.max.y)), 3.0, Color32::from_gray(80));
@@ -1275,7 +1537,7 @@ impl App {
         };
         let mut speed = if self.vs.shuttle != 0.0 { format!("   ▶ {:+}x", self.vs.shuttle) } else { String::new() };
         if self.player.muted() {
-            speed.push_str("   음소거(M)");
+            speed.push_str("   음소거(Shift+M)");
         } else if info.has_audio && self.player.error.is_some() {
             speed.push_str("   소리 장치 없음");
         }
@@ -1286,7 +1548,7 @@ impl App {
             egui::FontId::monospace(12.0),
             Color32::WHITE,
         );
-        painter.text(Pos2::new(bar.right(), bar.bottom() + 6.0), egui::Align2::RIGHT_TOP, format!("화면: {shown}   J K L · , . (Shift=1초) · M 음소거"), egui::FontId::proportional(11.0), Color32::GRAY);
+        painter.text(Pos2::new(bar.right(), bar.bottom() + 6.0), egui::Align2::RIGHT_TOP, format!("화면: {shown}   J K L · , . · I/O 구간 · M 마커"), egui::FontId::proportional(11.0), Color32::GRAY);
     }
 
     /// 오디오 파형(구간별 최소/최대). 가장 큰 소리를 높이 꽉 차게 맞춘다.
@@ -1359,6 +1621,8 @@ impl App {
                 let mut replan = false;
                 replan |= ui.checkbox(&mut self.cfg.write_xmp, "별점·채택/탈락을 XMP 사이드카(.xmp)로 기록").changed();
                 ui.checkbox(&mut self.cfg.verify_copy, "복사 후 내용 검증(원본과 한 번 더 비교)");
+                ui.checkbox(&mut self.cfg.xml_on_apply, "프리미어·다빈치용 XML 도 같이 만들기 (고른 구간 I/O → 시퀀스)")
+                    .on_hover_text("옮기거나 복사한 뒤의 최종 위치로 XML 을 만듭니다. 복사한 클립은 사본을 가리킵니다.\n저장 위치: 파일을 보낸 즐겨찾기 폴더(없으면 지금 폴더)");
                 ui.horizontal(|ui| {
                     replan |= ui.checkbox(&mut self.cfg.use_rule, "내보낼 때(이동/복사) 이름 규칙 사용").changed();
                     let r = ui.add_enabled(self.cfg.use_rule, egui::TextEdit::singleline(&mut self.cfg.rename_rule).desired_width(320.0));
@@ -1465,6 +1729,7 @@ impl App {
 
     /// 실행 결과를 목록에 반영
     fn finish_apply(&mut self, prog: &Arc<Mutex<Progress>>) {
+        let xml_note = if self.cfg.xml_on_apply { self.xml_after_apply(&prog.lock().unwrap()) } else { String::new() };
         let p = prog.lock().unwrap();
         for &i in &p.xmp_ok {
             let m = &mut self.items[i];
@@ -1493,7 +1758,7 @@ impl App {
             }
         }
         self.pending_dirty = Some(Instant::now());
-        self.status = format!("적용 완료: 성공 {} · 실패 {}", p.ok_items.len() + p.xmp_ok.len(), p.failures);
+        self.status = format!("적용 완료: 성공 {} · 실패 {}{xml_note}", p.ok_items.len() + p.xmp_ok.len(), p.failures);
         drop(p);
         if !remove.is_empty() {
             let mut k = 0;
@@ -1532,7 +1797,10 @@ impl App {
                     ("Ctrl+A / Esc", "전체 선택 / 선택 해제"),
                     ("J K L", "뒤로 / 정지 / 앞으로 (반복하면 2배씩, 2배 이상은 키프레임만)"),
                     ("Space", "재생/정지 (1배속, 소리 포함)"),
-                    ("M", "음소거 켜기/끄기"),
+                    ("I / O", "구간 시작 / 끝 (한 클립에 여러 구간 가능)"),
+                    ("M", "마커 (메모는 오른쪽 패널)"),
+                    ("Ctrl+Shift+X", "이 클립의 구간 모두 지우기"),
+                    ("Shift+M", "음소거 켜기/끄기"),
                     ("T / Y / B", "테크니컬 LUT / 룩 LUT / 보정 켜기·끄기 (화면에만)"),
                     (", .", "한 프레임 이동 (Shift = 1초)"),
                     ("타임라인 드래그", "빠른 탐색(키프레임) → 놓으면 정확한 프레임"),
@@ -1575,6 +1843,7 @@ impl eframe::App for App {
         }
         self.help_window(&ctx);
         self.grade_window(&ctx);
+        self.xml_window(&ctx);
         if self.grade_dirty {
             ctx.request_repaint();
         }

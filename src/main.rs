@@ -14,6 +14,7 @@ mod scan;
 #[cfg(sc_libav)]
 mod libav;
 mod video;
+mod xmlexport;
 mod xmp;
 
 fn main() -> eframe::Result {

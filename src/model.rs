@@ -42,8 +42,24 @@ pub enum Flag {
     Reject,
 }
 
+/// 영상 안의 고른 구간(초)
+#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
+pub struct Range {
+    pub start: f64,
+    pub end: f64,
+}
+
+/// 영상 안의 마커(초 + 메모)
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct Marker {
+    pub t: f64,
+    #[serde(default)]
+    pub note: String,
+}
+
 /// 사용자가 매긴 표시. 되돌리기(Ctrl+Z) 단위로 통째로 스냅샷한다.
-#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
 pub struct Marks {
     pub rating: u8, // 0 = 없음, 1..=5
     pub flag: Flag,
@@ -53,9 +69,16 @@ pub struct Marks {
     pub move_to: Option<usize>,
     /// 복사할 즐겨찾기 슬롯들.
     pub copy_to: Vec<usize>,
+    /// 인/아웃 구간(영상). 파일 작업이 아니라 XML 내보내기용 표시.
+    pub ranges: Vec<Range>,
+    pub markers: Vec<Marker>,
 }
 
 impl Marks {
+    /// '적용하기'로 실제 바꿀 것이 있는지(구간·마커는 제외)
+    pub fn needs_apply(&self, saved: &Marks) -> bool {
+        self.has_file_ops() || self.rating != saved.rating || self.flag != saved.flag
+    }
     pub fn has_file_ops(&self) -> bool {
         self.new_stem.is_some() || self.move_to.is_some() || !self.copy_to.is_empty()
     }
