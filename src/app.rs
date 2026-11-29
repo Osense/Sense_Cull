@@ -1133,7 +1133,7 @@ impl App {
             ui.small(tr("파일을 옮기거나 이름을 바꿀 예정이면, 여기 말고 '적용하기' 화면에서 'XML 도 같이 만들기'를 켜세요. 옮긴 뒤의 위치로 만들어 줘요.", "If you will move or rename files, turn on 'Also create XML' on the Apply screen instead. The XML then points to the new locations."));
             ui.separator();
             ui.checkbox(&mut self.cfg.xml_whole, tr("구간을 안 고른 채택(P) 클립은 통째로 넣기", "Include whole picked (P) clips that have no ranges"));
-            ui.small(tr("순서: 지금 목록 순서(촬영 시각). 탈락(X) 클립은 빠져요. 별점은 클립 설명에, 마커 메모는 마커로 들어가요.", "Order: the current list (capture time). Rejected (X) clips are left out. Ratings go into the clip comment, marker notes into markers."));
+            ui.small(tr("순서: '러프컷' 창에서 정한 순서(안 정했으면 촬영 순). 탈락(X) 클립은 빠져요. 별점·키워드는 클립 설명에, 색 라벨은 라벨 색으로, 마커 메모는 마커로, 키워드는 빈(bin)으로 들어가요.", "Order: as set in the 'Rough cut' window (capture order if not set). Rejected (X) clips are left out. Ratings and keywords go into the clip comment, color labels into label colors, marker notes into markers, keywords into bins."));
             let paths: Vec<PathBuf> = self.items.iter().map(|it| it.path.clone()).collect();
             let clips = self.xml_clips(&paths);
             let n = crate::xmlexport::count(&clips, self.cfg.xml_whole);
