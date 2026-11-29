@@ -117,7 +117,7 @@ impl Drop for Player {
 fn open_output(shared: Arc<Shared>) -> Result<(cpal::Stream, u32, usize), String> {
     use cpal::traits::{DeviceTrait, HostTrait, StreamTrait};
     let host = cpal::default_host();
-    let dev = host.default_output_device().ok_or("소리 출력 장치 없음")?;
+    let dev = host.default_output_device().ok_or(crate::i18n::tr("소리 출력 장치 없음", "No audio output device"))?;
     let sup = dev.default_output_config().map_err(|e| e.to_string())?;
     let cfg = sup.config();
     let (rate, ch) = (cfg.sample_rate, cfg.channels as usize);
@@ -125,7 +125,7 @@ fn open_output(shared: Arc<Shared>) -> Result<(cpal::Stream, u32, usize), String
     let stream = match sup.sample_format() {
         cpal::SampleFormat::F32 => dev.build_output_stream::<f32, _, _>(cfg, move |out, _| fill(out, &shared, ch, |v| v), err_cb, None),
         cpal::SampleFormat::I16 => dev.build_output_stream::<i16, _, _>(cfg, move |out, _| fill(out, &shared, ch, |v| (v * 32767.0) as i16), err_cb, None),
-        f => return Err(format!("지원하지 않는 출력 형식 {f:?}")),
+        f => return Err(t!("지원하지 않는 출력 형식 {f:?}", "Unsupported output format {f:?}")),
     }
     .map_err(|e| e.to_string())?;
     stream.play().map_err(|e| e.to_string())?;

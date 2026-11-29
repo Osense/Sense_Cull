@@ -13,15 +13,18 @@ use std::collections::{BTreeSet, HashMap, HashSet, VecDeque};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use std::time::Instant;
+use crate::i18n::tr;
 
-const ACCENT: Color32 = Color32::from_rgb(255, 196, 0);
-const PICK: Color32 = Color32::from_rgb(80, 200, 120);
-const REJECT: Color32 = Color32::from_rgb(230, 80, 80);
-const MOVE: Color32 = Color32::from_rgb(90, 160, 255);
-const RANGE_IN: Color32 = Color32::from_rgb(70, 170, 255);
-const RANGE_FILL: Color32 = Color32::from_rgba_premultiplied(20, 50, 80, 70);
-const MARKER: Color32 = Color32::from_rgb(120, 220, 120);
-const COPY: Color32 = Color32::from_rgb(190, 130, 255);
+// WSNS 색 (다크)
+const ACCENT: Color32 = crate::theme::BRAND;
+const STAR: Color32 = Color32::from_rgb(255, 201, 77);
+const PICK: Color32 = Color32::from_rgb(60, 196, 140);
+const REJECT: Color32 = Color32::from_rgb(239, 68, 68);
+const MOVE: Color32 = Color32::from_rgb(242, 166, 90);
+const COPY: Color32 = crate::theme::SKY;
+const RANGE_IN: Color32 = crate::theme::BRAND;
+const RANGE_FILL: Color32 = Color32::from_rgba_premultiplied(40, 32, 80, 90);
+const MARKER: Color32 = Color32::from_rgb(60, 196, 140);
 
 #[derive(Default)]
 struct Filters {
@@ -92,7 +95,9 @@ pub struct App {
     grade_err: Option<String>,
     show_grade: bool,
     show_xml: bool,
-    xml_whole: bool,
+    show_options: bool,
+    show_welcome: bool,
+    logo: Option<TextureHandle>,
     xml_msg: Option<(bool, String)>,
 
     undo: Vec<Vec<(usize, Marks)>>,
@@ -116,9 +121,18 @@ pub struct App {
 impl App {
     pub fn new(cc: &eframe::CreationContext<'_>) -> Self {
         crate::fonts::install(&cc.egui_ctx);
-        cc.egui_ctx.set_visuals(egui::Visuals::dark());
+        crate::theme::apply(&cc.egui_ctx);
         let store = Store::new();
         let cfg = store.load_config();
+        crate::i18n::set_english(match cfg.lang.as_str() {
+            "en" => true,
+            "ko" => false,
+            _ => crate::i18n::system_default() == "en",
+        });
+        let logo = image::load_from_memory(include_bytes!("../assets/icon-64.png")).ok().map(|img| {
+            let img = img.to_rgba8();
+            cc.egui_ctx.load_texture("logo", egui::ColorImage::from_rgba_unmultiplied([img.width() as usize, img.height() as usize], img.as_raw()), egui::TextureOptions::LINEAR)
+        });
         let loader = Loader::new(cc.egui_ctx.clone(), store.cache_dir());
         let pending = store.load_pending();
         let luts = crate::grade::Library::new(store.lut_dir());
@@ -152,7 +166,9 @@ impl App {
             grade_err: None,
             show_grade: false,
             show_xml: false,
-            xml_whole: true,
+            show_options: false,
+            show_welcome: false,
+            logo,
             xml_msg: None,
             undo: vec![],
             pending,
@@ -169,8 +185,9 @@ impl App {
             last_frame: Instant::now(),
             cfg,
         };
+        app.show_welcome = !app.cfg.seen_welcome;
         if !app.ffmpeg_ok {
-            app.status = "ffmpeg 를 찾지 못했습니다(개발용 빌드). 영상 미리보기를 쓰려면 ffmpeg.exe·ffprobe.exe 를 프로그램 옆에 두세요.".into();
+            app.status = tr("ffmpeg 를 찾지 못했어요(개발용 빌드). 영상 미리보기를 쓰려면 ffmpeg.exe·ffprobe.exe 를 프로그램 옆에 두세요.", "ffmpeg not found (dev build). Put ffmpeg.exe and ffprobe.exe next to the program to preview videos.").into();
         }
         // 명령줄 인자로 폴더를 받으면 그걸, 아니면 마지막 폴더
         let arg = std::env::args().nth(1).map(PathBuf::from).filter(|p| p.is_dir());
@@ -192,7 +209,7 @@ impl App {
                 it.marks = m.clone();
             }
         }
-        self.status = format!("{}개 파일", self.items.len());
+        self.status = t!("{}개 파일", "{} files", self.items.len());
         self.cfg.last_folder = Some(dir.clone());
         self.store.save_config(&self.cfg);
         // 트리에서 현재 폴더까지 펼치기
@@ -333,7 +350,7 @@ impl App {
                     self.sync_pending(i);
                 }
             }
-            self.status = format!("되돌림 ({n}개)");
+            self.status = t!("되돌림 ({n}개)", "Undone ({n})");
             self.rename_for = None;
         }
     }
@@ -503,7 +520,7 @@ impl App {
                 Key::M if modifiers.shift_only() => {
                     let m = !self.player.muted();
                     self.player.set_muted(m);
-                    self.status = if m { "음소거 (Shift+M)".into() } else { "소리 켬".into() };
+                    self.status = if m { tr("음소거 (Shift+M)", "Muted (Shift+M)").into() } else { tr("소리 켬", "Sound on").into() };
                 }
                 Key::I if modifiers.is_none() => self.mark_in(),
                 Key::O if modifiers.is_none() => self.mark_out(),
@@ -529,7 +546,7 @@ impl App {
     fn mark_in(&mut self) {
         if self.cur_video().is_some() {
             self.vs.mark_in = Some(self.vs.pos);
-            self.status = format!("시작점 {} — 끝낼 곳에서 O", fmt_time(self.vs.pos));
+            self.status = t!("시작점 {} — 끝낼 곳에서 O", "In at {}. Press O where it should end", fmt_time(self.vs.pos));
         }
     }
 
@@ -540,14 +557,14 @@ impl App {
         let start = self.vs.mark_in.take().unwrap_or_else(|| self.items[i].marks.ranges.iter().map(|r| r.end).filter(|&e| e < out).fold(0.0, f64::max));
         let (a, b) = if start <= out { (start, out) } else { (out, start) };
         if b - a < 0.04 {
-            self.status = "구간이 너무 짧습니다".into();
+            self.status = tr("구간이 너무 짧아요", "Range is too short").into();
             return;
         }
         self.edit_marks(&[i], |m| {
             m.ranges.push(crate::model::Range { start: a, end: b });
             m.ranges.sort_by(|x, y| x.start.total_cmp(&y.start));
         });
-        self.status = format!("구간 추가 {} ~ {} ({:.1}초)", fmt_time(a), fmt_time(b), b - a);
+        self.status = t!("구간 추가 {} ~ {} ({:.1}초)", "Range added {} ~ {} ({:.1}s)", fmt_time(a), fmt_time(b), b - a);
     }
 
     fn add_marker(&mut self) {
@@ -557,35 +574,35 @@ impl App {
             m.markers.push(crate::model::Marker { t, note: String::new() });
             m.markers.sort_by(|x, y| x.t.total_cmp(&y.t));
         });
-        self.status = format!("마커 {} — 오른쪽에서 메모를 쓸 수 있어요", fmt_time(t));
+        self.status = t!("마커 {} — 오른쪽에서 메모를 쓸 수 있어요", "Marker at {}. You can add a note on the right", fmt_time(t));
     }
 
     fn clear_ranges(&mut self) {
         let Some(i) = self.cur_video() else { return };
         self.vs.mark_in = None;
         self.edit_marks(&[i], |m| m.ranges.clear());
-        self.status = "이 클립의 구간을 모두 지웠습니다".into();
+        self.status = tr("이 클립의 구간을 모두 지웠어요", "Cleared all ranges of this clip").into();
     }
 
     /// 오른쪽 패널: 구간·마커 목록
     fn ranges_panel(&mut self, ui: &mut egui::Ui, i: usize) {
         let m = self.items[i].marks.clone();
         ui.horizontal(|ui| {
-            ui.strong(format!("구간 {}개", m.ranges.len()));
-            ui.small("I 시작 · O 끝 · M 마커").on_hover_text("고른 구간은 'XML 내보내기'로 프리미어·다빈치 시퀀스가 됩니다.\nCtrl+Shift+X: 이 클립 구간 모두 지우기");
+            ui.strong(t!("구간 {}개", "{} ranges", m.ranges.len()));
+            ui.small(tr("I 시작 · O 끝 · M 마커", "I in · O out · M marker")).on_hover_text(tr("고른 구간은 'XML 내보내기'로 프리미어·다빈치 시퀀스가 돼요.\nCtrl+Shift+X: 이 클립 구간 모두 지우기", "Ranges become a Premiere / DaVinci sequence with 'Export XML'.\nCtrl+Shift+X: clear all ranges of this clip"));
         });
         if let Some(t) = self.vs.mark_in {
-            ui.colored_label(RANGE_IN, format!("시작점 {} (O 를 누르면 구간 완성)", fmt_time(t)));
+            ui.colored_label(RANGE_IN, t!("시작점 {} (O 를 누르면 구간 완성)", "In at {} (press O to finish)", fmt_time(t)));
         }
         let mut del_r = None;
         for (k, r) in m.ranges.iter().enumerate() {
             ui.horizontal(|ui| {
-                if ui.link(format!("{}. {} ~ {}", k + 1, fmt_time(r.start), fmt_time(r.end))).on_hover_text("클릭하면 시작점으로 이동").clicked() {
+                if ui.link(format!("{}. {} ~ {}", k + 1, fmt_time(r.start), fmt_time(r.end))).on_hover_text(tr("클릭하면 시작점으로 이동", "Click to jump to the in point")).clicked() {
                     self.vs.pos = r.start;
                     self.vs.shuttle = 0.0;
                 }
-                ui.weak(format!("{:.1}초", r.end - r.start));
-                if ui.small_button("삭제").clicked() {
+                ui.weak(t!("{:.1}초", "{:.1}s", r.end - r.start));
+                if ui.small_button(tr("삭제", "Delete")).clicked() {
                     del_r = Some(k);
                 }
             });
@@ -596,7 +613,7 @@ impl App {
             });
         }
         if !m.markers.is_empty() {
-            ui.strong(format!("마커 {}개", m.markers.len()));
+            ui.strong(t!("마커 {}개", "{} markers", m.markers.len()));
         }
         let mut del_m = None;
         let mut new_note = None;
@@ -607,10 +624,10 @@ impl App {
                     self.vs.shuttle = 0.0;
                 }
                 let mut note = mk.note.clone();
-                if ui.add(egui::TextEdit::singleline(&mut note).hint_text("메모").desired_width(120.0)).changed() {
+                if ui.add(egui::TextEdit::singleline(&mut note).hint_text(tr("메모", "Note")).desired_width(120.0)).changed() {
                     new_note = Some((k, note));
                 }
-                if ui.small_button("삭제").clicked() {
+                if ui.small_button(tr("삭제", "Delete")).clicked() {
                     del_m = Some(k);
                 }
             });
@@ -639,7 +656,7 @@ impl App {
             if !it.kind.is_video() || it.marks.flag == Flag::Reject {
                 continue;
             }
-            if it.marks.ranges.is_empty() && !(self.xml_whole && it.marks.flag == Flag::Pick) {
+            if it.marks.ranges.is_empty() && !(self.cfg.xml_whole && it.marks.flag == Flag::Pick) {
                 continue;
             }
             let info = match self.probes.get(&it.path) {
@@ -664,12 +681,12 @@ impl App {
 
     fn write_xml(&mut self, dest: &Path, paths: &[PathBuf]) -> Result<usize, String> {
         let clips = self.xml_clips(paths);
-        let n = crate::xmlexport::count(&clips, self.xml_whole);
+        let n = crate::xmlexport::count(&clips, self.cfg.xml_whole);
         if n == 0 {
-            return Err("내보낼 구간이 없습니다. 영상에서 I(시작)·O(끝)로 구간을 고르거나, 채택(P)한 클립을 통째로 넣는 옵션을 켜세요.".into());
+            return Err(tr("내보낼 구간이 없어요. 영상에서 I(시작)·O(끝)로 구간을 고르거나, 채택(P)한 클립을 통째로 넣는 옵션을 켜세요.", "Nothing to export. Mark ranges with I (in) and O (out), or turn on the option to include whole picked (P) clips.").into());
         }
-        let name = dest.file_stem().map(|s| s.to_string_lossy().into_owned()).unwrap_or_else(|| "쎈스컬 셀렉".into());
-        std::fs::write(dest, crate::xmlexport::build(&name, &clips, self.xml_whole)).map_err(|e| format!("저장 실패: {e}"))?;
+        let name = dest.file_stem().map(|s| s.to_string_lossy().into_owned()).unwrap_or_else(|| tr("쎈스컬 셀렉", "Sense Cull selects").into());
+        std::fs::write(dest, crate::xmlexport::build(&name, &clips, self.cfg.xml_whole)).map_err(|e| t!("저장 실패: {e}", "Save failed: {e}"))?;
         Ok(n)
     }
 
@@ -691,24 +708,24 @@ impl App {
         }
         let dir = dirs.into_iter().max_by_key(|(_, n)| *n).map(|(d, _)| d).or_else(|| self.folder.clone());
         let Some(dir) = dir else { return String::new() };
-        let dest = dir.join(format!("쎈스컬_{}.xml", chrono::Local::now().format("%Y%m%d_%H%M%S")));
+        let dest = dir.join(t!("쎈스컬_{}.xml", "SenseCull_{}.xml", chrono::Local::now().format("%Y%m%d_%H%M%S")));
         match self.write_xml(&dest, &paths) {
-            Ok(n) => format!(" · XML 저장(구간 {n}개): {}", dest.display()),
-            Err(e) => format!(" · XML 안 만듦: {e}"),
+            Ok(n) => t!(" · XML 저장(구간 {n}개): {}", " · XML saved ({n} ranges): {}", dest.display()),
+            Err(e) => t!(" · XML 안 만듦: {e}", " · XML not created: {e}"),
         }
     }
 
     fn xml_window(&mut self, ctx: &egui::Context) {
         let mut open = self.show_xml;
-        egui::Window::new("프리미어 · 다빈치로 보내기 (XML)").open(&mut open).resizable(false).default_width(420.0).show(ctx, |ui| {
-            ui.label("쎈스컬에서 고른 구간을 프리미어 프로·다빈치 리졸브 시퀀스로 보냅니다.");
+        egui::Window::new(tr("프리미어 · 다빈치로 보내기 (XML)", "Send to Premiere · DaVinci (XML)")).open(&mut open).resizable(false).default_width(420.0).show(ctx, |ui| {
+            ui.label(tr("쎈스컬에서 고른 구간을 프리미어 프로·다빈치 리졸브 시퀀스로 보내요.", "Sends the ranges you picked to a Premiere Pro / DaVinci Resolve sequence."));
             ui.add_space(4.0);
             egui::Grid::new("xmlhelp").num_columns(2).spacing([8.0, 4.0]).show(ui, |ui| {
                 for (n, t) in [
-                    ("1", "영상에서 I(시작)·O(끝)로 구간을 고릅니다. 한 클립에 여러 구간도 됩니다. M 은 마커."),
-                    ("2", "아래 'XML 저장'으로 파일 하나를 만듭니다."),
-                    ("3", "프리미어: 파일 > 가져오기 에서 그 XML 하나만 고르면 끝. 원본 영상은 자동으로 연결됩니다."),
-                    ("", "다빈치: 파일 > 가져오기 > 타임라인 에서 XML 을 고릅니다."),
+                    ("1", tr("영상에서 I(시작)·O(끝)로 구간을 골라요. 한 클립에 여러 구간도 돼요. M 은 마커.", "Mark ranges with I (in) and O (out). A clip can have several ranges. M adds a marker.")),
+                    ("2", tr("아래 'XML 저장'으로 파일 하나를 만들어요.", "Click 'Save XML' below to create one file.")),
+                    ("3", tr("프리미어: 파일 > 가져오기 에서 그 XML 하나만 고르면 끝. 원본 영상은 자동으로 연결돼요.", "Premiere: File > Import and pick just that XML. The original videos are linked automatically.")),
+                    ("", tr("다빈치: 파일 > 가져오기 > 타임라인 에서 XML 을 골라요.", "DaVinci: File > Import > Timeline and pick the XML.")),
                 ] {
                     ui.strong(n);
                     ui.label(t);
@@ -716,23 +733,23 @@ impl App {
                 }
             });
             ui.add_space(4.0);
-            ui.small("파일을 옮기거나 이름을 바꿀 예정이면, 여기 말고 '적용하기' 화면에서 'XML 도 같이 만들기'를 켜세요. 옮긴 뒤의 위치로 만들어 줍니다.");
+            ui.small(tr("파일을 옮기거나 이름을 바꿀 예정이면, 여기 말고 '적용하기' 화면에서 'XML 도 같이 만들기'를 켜세요. 옮긴 뒤의 위치로 만들어 줘요.", "If you will move or rename files, turn on 'Also create XML' on the Apply screen instead. The XML then points to the new locations."));
             ui.separator();
-            ui.checkbox(&mut self.xml_whole, "구간을 안 고른 채택(P) 클립은 통째로 넣기");
-            ui.small("순서: 지금 목록 순서(촬영 시각). 탈락(X) 클립은 빠집니다. 별점은 클립 설명에, 마커 메모는 마커로 들어갑니다.");
+            ui.checkbox(&mut self.cfg.xml_whole, tr("구간을 안 고른 채택(P) 클립은 통째로 넣기", "Include whole picked (P) clips that have no ranges"));
+            ui.small(tr("순서: 지금 목록 순서(촬영 시각). 탈락(X) 클립은 빠져요. 별점은 클립 설명에, 마커 메모는 마커로 들어가요.", "Order: the current list (capture time). Rejected (X) clips are left out. Ratings go into the clip comment, marker notes into markers."));
             let paths: Vec<PathBuf> = self.items.iter().map(|it| it.path.clone()).collect();
             let clips = self.xml_clips(&paths);
-            let n = crate::xmlexport::count(&clips, self.xml_whole);
-            ui.label(format!("들어갈 구간: {n}개 (클립 {}개)", clips.iter().filter(|c| !crate::xmlexport::clip_ranges(c, self.xml_whole).is_empty()).count()));
-            if ui.add_enabled(n > 0, egui::Button::new("XML 저장…")).clicked() {
+            let n = crate::xmlexport::count(&clips, self.cfg.xml_whole);
+            ui.label(t!("들어갈 구간: {n}개 (클립 {}개)", "Ranges to export: {n} ({} clips)", clips.iter().filter(|c| !crate::xmlexport::clip_ranges(c, self.cfg.xml_whole).is_empty()).count()));
+            if ui.add_enabled(n > 0, crate::theme::primary(tr("XML 저장…", "Save XML…"))).clicked() {
                 let default_dir = self.folder.clone();
-                let mut dlg = rfd::FileDialog::new().add_filter("XML", &["xml"]).set_file_name(format!("쎈스컬_{}.xml", chrono::Local::now().format("%Y%m%d_%H%M")));
+                let mut dlg = rfd::FileDialog::new().add_filter("XML", &["xml"]).set_file_name(t!("쎈스컬_{}.xml", "SenseCull_{}.xml", chrono::Local::now().format("%Y%m%d_%H%M")));
                 if let Some(d) = default_dir {
                     dlg = dlg.set_directory(d);
                 }
                 if let Some(dest) = dlg.save_file() {
                     self.xml_msg = Some(match self.write_xml(&dest, &paths) {
-                        Ok(n) => (true, format!("저장했습니다: {} (구간 {n}개). 프리미어에서 파일 > 가져오기로 여세요.", dest.display())),
+                        Ok(n) => (true, t!("저장했어요: {} (구간 {n}개). 프리미어에서 파일 > 가져오기로 여세요.", "Saved: {} ({n} ranges). Open it in Premiere with File > Import.", dest.display())),
                         Err(e) => (false, e),
                     });
                 }
@@ -749,12 +766,12 @@ impl App {
     /// 0 = 테크니컬 LUT, 1 = 룩 LUT, 2 = 보정
     fn toggle_grade(&mut self, which: usize) {
         let (v, name) = match which {
-            0 => (&mut self.cfg.tech_on, "테크니컬 LUT"),
-            1 => (&mut self.cfg.look_on, "룩 LUT"),
-            _ => (&mut self.cfg.adjust_on, "보정"),
+            0 => (&mut self.cfg.tech_on, tr("테크니컬 LUT", "Technical LUT")),
+            1 => (&mut self.cfg.look_on, tr("룩 LUT", "Look LUT")),
+            _ => (&mut self.cfg.adjust_on, tr("보정", "Adjust")),
         };
         *v = !*v;
-        self.status = format!("{name} {} (화면에만 적용)", if *v { "켬" } else { "끔" });
+        self.status = t!("{name} {} (화면에만 적용)", "{name} {} (screen only)", if *v { tr("켬", "on") } else { tr("끔", "off") });
         self.grade_dirty = true;
     }
 
@@ -797,62 +814,62 @@ impl App {
             v.push(n.clone());
         }
         if self.cfg.adjust_on && !self.cfg.adjust.is_identity() {
-            v.push("보정".into());
+            v.push(tr("보정", "Adjust").into());
         }
         if let Some(n) = self.cfg.look_lut.as_ref().filter(|_| self.cfg.look_on) {
             v.push(n.clone());
         }
-        Some(format!("모니터링: {}", v.join(" → ")))
+        Some(t!("모니터링: {}", "Monitoring: {}", v.join(" → ")))
     }
 
     fn grade_window(&mut self, ctx: &egui::Context) {
         let mut open = self.show_grade;
         let mut dirty = false;
-        egui::Window::new("LUT · 보정 (모니터링)").open(&mut open).resizable(false).default_width(340.0).show(ctx, |ui| {
-            ui.colored_label(ACCENT, "모니터링용입니다. 화면에만 적용되고 원본 파일에는 적용되지 않습니다.");
-            ui.small("순서: 테크니컬 LUT → 보정 → 룩 LUT. 영상에만 적용됩니다.");
+        egui::Window::new(tr("LUT · 보정 (모니터링)", "LUT · Adjust (monitoring)")).open(&mut open).resizable(false).default_width(340.0).show(ctx, |ui| {
+            ui.colored_label(ACCENT, tr("모니터링용이에요. 화면에만 적용되고 원본 파일에는 적용되지 않아요.", "For monitoring only. Applied on screen, never to the original files."));
+            ui.small(tr("순서: 테크니컬 LUT → 보정 → 룩 LUT. 영상에만 적용돼요.", "Order: technical LUT → adjust → look LUT. Videos only."));
             ui.separator();
             let names = self.luts.names.clone();
             let mut lut_row = |ui: &mut egui::Ui, label: &str, key: &str, on: &mut bool, sel: &mut Option<String>| {
                 ui.horizontal(|ui| {
                     dirty |= ui.checkbox(on, format!("{label} ({key})")).changed();
-                    egui::ComboBox::from_id_salt(label).width(180.0).selected_text(sel.clone().unwrap_or_else(|| "없음".into())).show_ui(ui, |ui| {
-                        dirty |= ui.selectable_value(sel, None, "없음").changed();
+                    egui::ComboBox::from_id_salt(label).width(180.0).selected_text(sel.clone().unwrap_or_else(|| tr("없음", "None").into())).show_ui(ui, |ui| {
+                        dirty |= ui.selectable_value(sel, None, tr("없음", "None")).changed();
                         for n in &names {
                             dirty |= ui.selectable_value(sel, Some(n.clone()), n).changed();
                         }
                     });
                 });
             };
-            lut_row(ui, "테크니컬 LUT", "T", &mut self.cfg.tech_on, &mut self.cfg.tech_lut);
-            ui.small("   예: V-Log → Rec.709 (카메라 색공간 변환)");
-            lut_row(ui, "룩 LUT", "Y", &mut self.cfg.look_on, &mut self.cfg.look_lut);
-            ui.small("   색감 LUT (709 입력용)");
+            lut_row(ui, tr("테크니컬 LUT", "Technical LUT"), "T", &mut self.cfg.tech_on, &mut self.cfg.tech_lut);
+            ui.small(tr("   예: V-Log → Rec.709 (카메라 색공간 변환)", "   e.g. V-Log → Rec.709 (camera color space)"));
+            lut_row(ui, tr("룩 LUT", "Look LUT"), "Y", &mut self.cfg.look_on, &mut self.cfg.look_lut);
+            ui.small(tr("   색감 LUT (709 입력용)", "   Creative LUT (expects Rec.709)"));
             ui.separator();
-            dirty |= ui.checkbox(&mut self.cfg.adjust_on, "간단 보정 (B)").changed();
+            dirty |= ui.checkbox(&mut self.cfg.adjust_on, tr("간단 보정 (B)", "Quick adjust (B)")).changed();
             let a = &mut self.cfg.adjust;
             egui::Grid::new("adj").num_columns(2).show(ui, |ui| {
-                ui.label("노출");
+                ui.label(tr("노출", "Exposure"));
                 dirty |= ui.add(egui::Slider::new(&mut a.exposure, -3.0..=3.0).step_by(0.1).suffix(" EV")).changed();
                 ui.end_row();
-                ui.label("대비");
+                ui.label(tr("대비", "Contrast"));
                 dirty |= ui.add(egui::Slider::new(&mut a.contrast, -1.0..=1.0).step_by(0.05)).changed();
                 ui.end_row();
-                ui.label("채도");
+                ui.label(tr("채도", "Saturation"));
                 dirty |= ui.add(egui::Slider::new(&mut a.saturation, 0.0..=2.0).step_by(0.05)).changed();
                 ui.end_row();
-                ui.label("색온도");
-                dirty |= ui.add(egui::Slider::new(&mut a.temperature, -1.0..=1.0).step_by(0.05)).on_hover_text("- 차갑게 / + 따뜻하게").changed();
+                ui.label(tr("색온도", "Temperature"));
+                dirty |= ui.add(egui::Slider::new(&mut a.temperature, -1.0..=1.0).step_by(0.05)).on_hover_text(tr("- 차갑게 / + 따뜻하게", "- cooler / + warmer")).changed();
                 ui.end_row();
             });
-            if ui.button("보정 초기화").clicked() {
+            if ui.button(tr("보정 초기화", "Reset adjust")).clicked() {
                 *a = Default::default();
                 dirty = true;
             }
             ui.separator();
             ui.horizontal(|ui| {
-                ui.strong(format!("LUT 보관함 ({}개)", names.len()));
-                if ui.button("LUT 불러오기 (.cube)").clicked() {
+                ui.strong(t!("LUT 보관함 ({}개)", "LUT library ({})", names.len()));
+                if ui.button(tr("LUT 불러오기 (.cube)", "Import LUT (.cube)")).clicked() {
                     if let Some(files) = rfd::FileDialog::new().add_filter("LUT", &["cube", "CUBE"]).pick_files() {
                         let (mut ok, mut errs) = (0, vec![]);
                         for f in files {
@@ -861,18 +878,18 @@ impl App {
                                 Err(e) => errs.push(e),
                             }
                         }
-                        self.status = if errs.is_empty() { format!("LUT {ok}개를 보관함에 넣었습니다") } else { format!("LUT {ok}개 추가, 실패: {}", errs.join(" / ")) };
+                        self.status = if errs.is_empty() { t!("LUT {ok}개를 보관함에 넣었어요", "Added {ok} LUTs to the library") } else { t!("LUT {ok}개 추가, 실패: {}", "Added {ok} LUTs, failed: {}", errs.join(" / ")) };
                         dirty = true;
                     }
                 }
             });
-            ui.small("불러온 LUT 는 프로그램 안(설정 폴더)에 복사해 두므로 원래 파일을 지워도 됩니다.");
+            ui.small(tr("불러온 LUT 는 프로그램 안(설정 폴더)에 복사해 두므로 원래 파일을 지워도 돼요.", "Imported LUTs are copied into the app (settings folder), so the original files can be deleted."));
             let mut remove = None;
             egui::ScrollArea::vertical().max_height(140.0).show(ui, |ui| {
                 for n in &names {
                     ui.horizontal(|ui| {
                         ui.label(n);
-                        if ui.small_button("삭제").clicked() {
+                        if ui.small_button(tr("삭제", "Delete")).clicked() {
                             remove = Some(n.clone());
                         }
                     });
@@ -918,7 +935,7 @@ impl App {
 
     fn toggle_move(&mut self, t: &[usize], slot: usize) {
         if self.cfg.favorites[slot].is_none() {
-            self.status = format!("즐겨찾기 {}번 폴더가 비어 있습니다. 왼쪽에서 지정하세요.", slot + 1);
+            self.status = t!("즐겨찾기 {}번 폴더가 비어 있어요. 왼쪽에서 지정하세요.", "Favorite folder {} is empty. Set it on the left.", slot + 1);
             return;
         }
         let all = t.iter().all(|&i| self.items[i].marks.move_to == Some(slot));
@@ -927,7 +944,7 @@ impl App {
 
     fn toggle_copy(&mut self, t: &[usize], slot: usize) {
         if self.cfg.favorites[slot].is_none() {
-            self.status = format!("즐겨찾기 {}번 폴더가 비어 있습니다. 왼쪽에서 지정하세요.", slot + 1);
+            self.status = t!("즐겨찾기 {}번 폴더가 비어 있어요. 왼쪽에서 지정하세요.", "Favorite folder {} is empty. Set it on the left.", slot + 1);
             return;
         }
         let all = t.iter().all(|&i| self.items[i].marks.copy_to.contains(&slot));
@@ -959,70 +976,180 @@ impl App {
     // ───────────────────────── 화면 ─────────────────────────
 
     fn top_bar(&mut self, ui: &mut egui::Ui) {
+        ui.add_space(4.0);
         ui.horizontal(|ui| {
-            ui.strong(egui::RichText::new("쎈스컬").color(ACCENT));
-            ui.separator();
+            if let Some(l) = &self.logo {
+                ui.add(egui::Image::new(l).fit_to_exact_size(Vec2::splat(22.0)));
+            }
+            ui.label(egui::RichText::new(tr("쎈스컬", "Sense Cull")).strong().size(15.0).color(crate::theme::TEXT));
+            ui.add_space(10.0);
             let mut changed = false;
-            changed |= toggle_chip(ui, &mut self.filters.hide_photos, "사진 숨김");
-            changed |= toggle_chip(ui, &mut self.filters.hide_videos, "영상 숨김");
-            changed |= toggle_chip(ui, &mut self.filters.hide_rejected, "탈락 숨김");
-            changed |= toggle_chip(ui, &mut self.filters.picks_only, "채택만");
-            ui.label("별점");
+            changed |= toggle_chip(ui, &mut self.filters.hide_photos, tr("사진 숨김", "Hide photos"));
+            changed |= toggle_chip(ui, &mut self.filters.hide_videos, tr("영상 숨김", "Hide videos"));
+            changed |= toggle_chip(ui, &mut self.filters.hide_rejected, tr("탈락 숨김", "Hide rejects"));
+            changed |= toggle_chip(ui, &mut self.filters.picks_only, tr("채택만", "Picks only"));
             egui::ComboBox::from_id_salt("minr")
-                .width(60.0)
-                .selected_text(if self.filters.min_rating == 0 { "전체".to_string() } else { format!("{}★ 이상", self.filters.min_rating) })
+                .width(78.0)
+                .selected_text(if self.filters.min_rating == 0 { tr("별점 전체", "Any rating").to_string() } else { t!("{}★ 이상", "{}★ +", self.filters.min_rating) })
                 .show_ui(ui, |ui| {
                     for r in 0..=5u8 {
-                        let t = if r == 0 { "전체".to_string() } else { format!("{r}★ 이상") };
+                        let t = if r == 0 { tr("별점 전체", "Any rating").to_string() } else { t!("{r}★ 이상", "{r}★ +") };
                         changed |= ui.selectable_value(&mut self.filters.min_rating, r, t).changed();
                     }
-                });
+                })
+                .response
+                .on_hover_text(tr("이 별점 이상만 보여요", "Show only this rating and above"));
             if changed {
                 self.rebuild_view();
                 self.on_current_changed();
             }
-            ui.separator();
-            ui.checkbox(&mut self.cfg.auto_advance, "표시 후 다음으로");
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                if ui.button(tr("옵션", "Options")).on_hover_text(tr("언어, 동작 방식, 안내 다시 보기", "Language, behavior, show the guide again")).clicked() {
+                    self.show_options = !self.show_options;
+                }
+                if ui.button(tr("도움말", "Help")).on_hover_text(tr("단축키와 사용 안내", "Shortcuts and guide")).clicked() {
+                    self.show_help = !self.show_help;
+                }
+                ui.separator();
                 let n = self.pending_count();
-                let btn = egui::Button::new(egui::RichText::new(format!("적용하기 ({n})")).strong()).fill(if n > 0 { Color32::from_rgb(70, 60, 10) } else { Color32::TRANSPARENT });
-                if ui.add_enabled(n > 0, btn).on_hover_text("Ctrl+Enter").clicked() {
+                let apply_btn = if n > 0 { crate::theme::primary(&t!("적용하기 {n}", "Apply {n}")) } else { egui::Button::new(tr("적용하기", "Apply")) };
+                if ui
+                    .add_enabled(n > 0, apply_btn)
+                    .on_hover_text(tr("표시해 둔 별점·이름·이동·복사를 실제 파일에 적용해요. 실행 전에 목록을 먼저 보여 줘요. (Ctrl+Enter)", "Apply the marked ratings, names, moves and copies to the real files. You see the list before anything runs. (Ctrl+Enter)"))
+                    .on_disabled_hover_text(tr("아직 표시한 게 없어요", "Nothing marked yet"))
+                    .clicked()
+                {
                     self.open_apply();
                 }
-                if ui.button("XML 내보내기").on_hover_text("고른 구간(I/O)을 프리미어·다빈치 시퀀스로").clicked() {
+                if ui.button(tr("XML 내보내기", "Export XML")).on_hover_text(tr("고른 구간(I/O)을 프리미어·다빈치 시퀀스로 보내요", "Send picked ranges (I/O) to a Premiere / DaVinci sequence")).clicked() {
                     self.show_xml = !self.show_xml;
                     self.xml_msg = None;
                 }
-                let lut_btn = egui::Button::new("LUT · 보정").fill(if self.grade_active { Color32::from_rgb(30, 55, 75) } else { Color32::TRANSPARENT });
-                if ui.add(lut_btn).on_hover_text("모니터링용 LUT·노출·대비 (원본에는 적용 안 됨)").clicked() {
+                let lut_btn = egui::Button::new(tr("LUT · 보정", "LUT · Adjust")).selected(self.grade_active);
+                if ui.add(lut_btn).on_hover_text(tr("모니터링용 LUT·노출·대비 (원본에는 적용 안 돼요)", "Monitoring LUT, exposure, contrast (never applied to files)")).clicked() {
                     self.show_grade = !self.show_grade;
                 }
-                if ui.button("단축키").clicked() {
-                    self.show_help = !self.show_help;
-                }
-                if ui.add_enabled(!self.undo.is_empty(), egui::Button::new("되돌리기")).on_hover_text("Ctrl+Z").clicked() {
+                if ui.add_enabled(!self.undo.is_empty(), egui::Button::new(tr("되돌리기", "Undo"))).on_hover_text("Ctrl+Z").clicked() {
                     self.do_undo();
                 }
             });
         });
+        ui.add_space(4.0);
+    }
+
+    fn options_window(&mut self, ctx: &egui::Context) {
+        let mut open = self.show_options;
+        egui::Window::new(tr("옵션", "Options")).open(&mut open).resizable(false).collapsible(false).default_width(360.0).show(ctx, |ui| {
+            ui.label(egui::RichText::new(tr("언어", "Language")).strong());
+            ui.horizontal(|ui| {
+                let mut lang = if crate::i18n::en() { "en" } else { "ko" };
+                let before = lang;
+                ui.selectable_value(&mut lang, "ko", "한국어");
+                ui.selectable_value(&mut lang, "en", "English");
+                if lang != before {
+                    self.cfg.lang = lang.to_string();
+                    crate::i18n::set_english(lang == "en");
+                    self.store.save_config(&self.cfg);
+                }
+            });
+            ui.separator();
+            ui.label(egui::RichText::new(tr("동작", "Behavior")).strong());
+            ui.checkbox(&mut self.cfg.auto_advance, tr("별점·채택/탈락을 매기면 다음 파일로", "Go to the next file after rating / pick / reject"));
+            ui.checkbox(&mut self.cfg.write_xmp, tr("적용할 때 별점을 XMP 사이드카(.xmp)로 기록 (라이트룸·브리지 호환)", "Write ratings to XMP sidecars (.xmp) on Apply (Lightroom / Bridge)"));
+            ui.checkbox(&mut self.cfg.verify_copy, tr("복사 후 내용 검증 (원본과 한 번 더 비교, 안전하지만 느려요)", "Verify copies (compare with the original again; safer but slower)"));
+            ui.checkbox(&mut self.cfg.xml_whole, tr("XML: 구간을 안 고른 채택 클립은 통째로 넣기", "XML: include whole picked clips that have no ranges"));
+            ui.separator();
+            ui.label(egui::RichText::new(tr("안내", "Guide")).strong());
+            if ui.button(tr("처음 안내 다시 보기", "Show the welcome guide again")).clicked() {
+                self.show_welcome = true;
+            }
+            ui.add_space(6.0);
+            ui.weak(t!("쎈스컬 {} · WSNS", "Sense Cull {} · WSNS", env!("CARGO_PKG_VERSION")));
+            ui.weak(tr("설정과 표시는 앱 데이터 폴더에 저장되고, 촬영 폴더에는 '적용하기' 전까지 아무것도 쓰지 않아요.", "Settings and marks live in the app data folder. Nothing is written to your footage folders until you Apply."));
+        });
+        self.show_options = open;
+    }
+
+    /// 처음 실행 안내: 한 화면에 쓰는 순서를 보여 준다
+    fn welcome_window(&mut self, ctx: &egui::Context) {
+        if !self.show_welcome {
+            return;
+        }
+        let mut close = false;
+        egui::Window::new(tr("쎈스컬 사용 안내", "How Sense Cull works"))
+            .collapsible(false)
+            .resizable(false)
+            .anchor(egui::Align2::CENTER_CENTER, Vec2::ZERO)
+            .default_width(520.0)
+            .show(ctx, |ui| {
+                if let Some(l) = &self.logo {
+                    ui.horizontal(|ui| {
+                        ui.add(egui::Image::new(l).fit_to_exact_size(Vec2::splat(40.0)));
+                        ui.vertical(|ui| {
+                            ui.label(egui::RichText::new(tr("무거운 영상도 가볍게 훑고, 빠르게 골라요", "Skim heavy footage lightly, pick fast")).strong().size(16.0));
+                            ui.label(egui::RichText::new(tr("원본은 '적용하기' 전까지 그대로예요.", "Your originals stay untouched until you Apply.")).color(crate::theme::TEXT2));
+                        });
+                    });
+                }
+                ui.add_space(8.0);
+                let steps: [(&str, &str); 5] = [
+                    (tr("폴더 열기", "Open a folder"), tr("왼쪽 '폴더 열기'나 폴더 트리를 눌러요. 사진·영상이 촬영 시각 순으로 섞여 나와요.", "Click 'Open folder' or the tree on the left. Photos and videos are listed together by capture time.")),
+                    (tr("훑어보기", "Skim"), tr("좌우 방향키로 파일 이동. 영상은 타임라인을 끌거나 J K L 로 빨리 보고, Space 로 소리와 함께 재생해요.", "Left / right arrow keys move between files. Drag the timeline or use J K L to scan videos, Space plays with sound.")),
+                    (tr("고르기", "Pick"), tr("1~5 별점, P 채택, X 탈락. Alt+숫자로 즐겨찾기 폴더에 이동, Ctrl+Alt+숫자로 복사를 표시해요.", "1–5 rating, P pick, X reject. Alt+number marks a move to a favorite folder, Ctrl+Alt+number a copy.")),
+                    (tr("구간 찍기", "Mark ranges"), tr("영상에서 I(시작)·O(끝)로 쓸 구간을, M 으로 마커를 찍어요.", "In a video, mark usable ranges with I (in) and O (out), and markers with M.")),
+                    (tr("적용 · 내보내기", "Apply · export"), tr("'적용하기'에서 목록을 확인하고 실행해요. 'XML 내보내기'로 프리미어·다빈치 시퀀스를 만들어 이어서 편집해요.", "Review the list in 'Apply' and run it. 'Export XML' makes a Premiere / DaVinci sequence so you can keep editing there.")),
+                ];
+                egui::Grid::new("welcome").striped(false).num_columns(2).spacing([12.0, 10.0]).show(ui, |ui| {
+                    for (k, (title, body)) in steps.iter().enumerate() {
+                        crate::theme::step_no(ui, k + 1);
+                        ui.vertical(|ui| {
+                            ui.label(egui::RichText::new(*title).strong());
+                            ui.add(egui::Label::new(egui::RichText::new(*body).color(crate::theme::TEXT2)).wrap());
+                        });
+                        ui.end_row();
+                    }
+                });
+                ui.add_space(8.0);
+                ui.label(egui::RichText::new(tr("버튼에 마우스를 올리면 설명이 나와요. 단축키 전체는 '도움말'에 있어요.", "Hover over any button for a hint. All shortcuts are under 'Help'.")).color(crate::theme::TEXT2));
+                ui.add_space(6.0);
+                ui.horizontal(|ui| {
+                    if ui.add(crate::theme::primary(tr("시작하기", "Get started"))).clicked() {
+                        close = true;
+                    }
+                    if self.folder.is_none() && ui.button(tr("폴더 열기", "Open folder")).clicked() {
+                        close = true;
+                        if let Some(d) = rfd::FileDialog::new().pick_folder() {
+                            self.open_folder(d);
+                        }
+                    }
+                });
+            });
+        if ctx.input(|i| i.key_pressed(Key::Escape)) {
+            close = true;
+        }
+        if close {
+            self.show_welcome = false;
+            self.cfg.seen_welcome = true;
+            self.store.save_config(&self.cfg);
+        }
     }
 
     fn left_panel(&mut self, ui: &mut egui::Ui) {
         ui.horizontal(|ui| {
-            if ui.button("폴더 열기").clicked() {
+            if ui.button(tr("폴더 열기", "Open folder")).clicked() {
                 if let Some(d) = rfd::FileDialog::new().pick_folder() {
                     self.open_folder(d);
                 }
             }
-            if ui.checkbox(&mut self.cfg.recursive, "하위 폴더 포함").changed() {
+            if ui.checkbox(&mut self.cfg.recursive, tr("하위 폴더 포함", "Include subfolders")).changed() {
                 if let Some(f) = self.folder.clone() {
                     self.open_folder(f);
                 }
             }
         });
         ui.separator();
-        ui.strong("즐겨찾기 폴더");
-        ui.small("Alt+번호 이동 · Ctrl+Alt+번호 복사");
+        ui.strong(tr("즐겨찾기 폴더", "Favorite folders"));
+        ui.small(tr("Alt+번호 이동 · Ctrl+Alt+번호 복사", "Alt+number move · Ctrl+Alt+number copy"));
         let mut counts = [(0usize, 0usize); 9];
         for it in &self.items {
             if let Some(s) = it.marks.move_to {
@@ -1040,17 +1167,17 @@ impl App {
                     .as_ref()
                     .map(|p| p.file_name().map(|s| s.to_string_lossy().into_owned()).unwrap_or_else(|| p.display().to_string()))
                     .unwrap_or_else(|| "—".into());
-                let full = self.cfg.favorites[slot].as_ref().map(|p| p.display().to_string()).unwrap_or_else(|| "비어 있음 (지정 버튼)".into());
+                let full = self.cfg.favorites[slot].as_ref().map(|p| p.display().to_string()).unwrap_or_else(|| tr("비어 있음 (지정 버튼)", "Empty (use Set)").into());
                 let r = ui.add(egui::Label::new(egui::RichText::new(name)).truncate().sense(Sense::click())).on_hover_text(full);
                 if r.clicked() && self.cfg.favorites[slot].is_some() {
                     self.toggle_move(&t, slot);
                 }
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                    if self.cfg.favorites[slot].is_some() && ui.small_button("x").on_hover_text("지정 해제").clicked() {
+                    if self.cfg.favorites[slot].is_some() && ui.small_button("x").on_hover_text(tr("지정 해제", "Clear")).clicked() {
                         self.cfg.favorites[slot] = None;
                         self.store.save_config(&self.cfg);
                     }
-                    if ui.small_button("지정").clicked() {
+                    if ui.small_button(tr("지정", "Set")).clicked() {
                         if let Some(d) = rfd::FileDialog::new().pick_folder() {
                             self.cfg.favorites[slot] = Some(d);
                             self.store.save_config(&self.cfg);
@@ -1058,16 +1185,16 @@ impl App {
                     }
                     let (m, c) = counts[slot];
                     if c > 0 {
-                        ui.colored_label(COPY, format!("복사 {c}"));
+                        ui.colored_label(COPY, t!("복사 {c}", "copy {c}"));
                     }
                     if m > 0 {
-                        ui.colored_label(MOVE, format!("이동 {m}"));
+                        ui.colored_label(MOVE, t!("이동 {m}", "move {m}"));
                     }
                 });
             });
         }
         ui.separator();
-        ui.strong("폴더");
+        ui.strong(tr("폴더", "Folders"));
         egui::ScrollArea::both().auto_shrink([false, false]).show(ui, |ui| {
             for root in roots() {
                 self.tree_node(ui, &root, 0);
@@ -1096,7 +1223,7 @@ impl App {
             }
             r.context_menu(|ui| {
                 for s in 0..9 {
-                    if ui.button(format!("즐겨찾기 {}번으로 지정", s + 1)).clicked() {
+                    if ui.button(t!("즐겨찾기 {}번으로 지정", "Set as favorite {}", s + 1)).clicked() {
                         self.cfg.favorites[s] = Some(dir.to_path_buf());
                         self.store.save_config(&self.cfg);
                         ui.close();
@@ -1117,62 +1244,62 @@ impl App {
 
     fn right_panel(&mut self, ui: &mut egui::Ui) {
         let Some(i) = self.cur_item() else {
-            ui.label("파일 없음");
+            ui.label(tr("파일 없음", "No file"));
             return;
         };
         if self.selected.len() > 1 {
-            ui.colored_label(ACCENT, format!("{}개 선택됨 — 단축키가 모두에 적용됩니다", self.selected.len()));
+            ui.colored_label(ACCENT, t!("{}개 선택됨 — 단축키가 모두에 적용돼요", "{} selected. Shortcuts apply to all of them", self.selected.len()));
             ui.separator();
         }
         let it = self.items[i].clone();
         ui.heading(egui::RichText::new(it.file_name()).size(16.0));
         egui::Grid::new("info").num_columns(2).spacing([8.0, 3.0]).show(ui, |ui| {
-            ui.label("종류");
+            ui.label(tr("종류", "Type"));
             ui.label(it.kind.label());
             ui.end_row();
-            ui.label("크기");
+            ui.label(tr("크기", "Size"));
             ui.label(human_size(it.size));
             ui.end_row();
-            ui.label("촬영");
-            ui.label(format!("{}{}", it.captured.format("%Y-%m-%d %H:%M:%S"), if it.captured_from_exif { "" } else { " (수정 시각)" }));
+            ui.label(tr("촬영", "Captured"));
+            ui.label(format!("{}{}", it.captured.format("%Y-%m-%d %H:%M:%S"), if it.captured_from_exif { "" } else { tr(" (수정 시각)", " (modified time)") }));
             ui.end_row();
-            ui.label("폴더");
+            ui.label(tr("폴더", "Folders"));
             ui.add(egui::Label::new(it.path.parent().map(|p| p.display().to_string()).unwrap_or_default()).truncate());
             ui.end_row();
             if it.kind.is_video() {
                 match self.probes.get(&it.path) {
                     Some(Ok(v)) => {
-                        ui.label("코덱");
+                        ui.label(tr("코덱", "Codec"));
                         ui.label(format!("{} {}", v.codec, v.profile));
                         ui.end_row();
-                        ui.label("픽셀");
+                        ui.label(tr("픽셀", "Pixels"));
                         ui.label(&v.pix_fmt);
                         ui.end_row();
-                        ui.label("해상도");
+                        ui.label(tr("해상도", "Resolution"));
                         ui.label(format!("{}×{} · {:.3} fps", v.width, v.height, v.fps));
                         ui.end_row();
-                        ui.label("길이");
+                        ui.label(tr("길이", "Duration"));
                         ui.label(fmt_time(v.duration));
                         ui.end_row();
                         if let Some(ct) = &v.creation_time {
-                            ui.label("기록 시각");
+                            ui.label(tr("기록 시각", "Recorded"));
                             ui.label(ct.replace('T', " ").trim_end_matches('Z').split('.').next().unwrap_or("").to_string() + " (UTC)");
                             ui.end_row();
                         }
                         if v.bit_rate > 0 {
-                            ui.label("비트레이트");
+                            ui.label(tr("비트레이트", "Bit rate"));
                             ui.label(format!("{:.0} Mbps", v.bit_rate as f64 / 1e6));
                             ui.end_row();
                         }
                     }
                     Some(Err(e)) => {
-                        ui.label("오류");
+                        ui.label(tr("오류", "Error"));
                         ui.colored_label(REJECT, e);
                         ui.end_row();
                     }
                     None => {
-                        ui.label("정보");
-                        ui.label("읽는 중…");
+                        ui.label(tr("정보", "Info"));
+                        ui.label(tr("읽는 중…", "Reading…"));
                         ui.end_row();
                     }
                 }
@@ -1180,7 +1307,7 @@ impl App {
         });
         if let Some(Ok(v)) = self.probes.get(&it.path) {
             if v.codec == "h264" && v.pix_fmt.contains("422") {
-                ui.small("H.264 4:2:2 는 GPU 디코딩이 안 돼 CPU 로 읽습니다. 드래그 중엔 키프레임만 보여 줍니다.");
+                ui.small(tr("H.264 4:2:2 는 GPU 디코딩이 안 돼 CPU 로 읽어요. 드래그 중엔 키프레임만 보여 줘요.", "H.264 4:2:2 can't be decoded on the GPU, so it is read on the CPU. While dragging only keyframes are shown."));
             }
         }
         ui.separator();
@@ -1189,7 +1316,7 @@ impl App {
         ui.horizontal(|ui| {
             for r in 1..=5u8 {
                 let on = it.marks.rating >= r;
-                if ui.add(egui::Button::new(egui::RichText::new("★").size(20.0).color(if on { ACCENT } else { Color32::GRAY })).frame(false)).clicked() {
+                if ui.add(egui::Button::new(egui::RichText::new("★").size(20.0).color(if on { STAR } else { Color32::GRAY })).frame(false)).clicked() {
                     let t = self.targets();
                     let nr = if it.marks.rating == r { 0 } else { r };
                     self.edit_marks(&t, |m| m.rating = nr);
@@ -1199,12 +1326,12 @@ impl App {
         });
         ui.horizontal(|ui| {
             let t = self.targets();
-            if ui.add(egui::Button::new(egui::RichText::new("채택 P").color(PICK)).selected(it.marks.flag == Flag::Pick)).clicked() {
+            if ui.add(egui::Button::new(egui::RichText::new(tr("채택 P", "Pick P")).color(PICK)).selected(it.marks.flag == Flag::Pick)).clicked() {
                 let nf = if it.marks.flag == Flag::Pick { Flag::None } else { Flag::Pick };
                 self.edit_marks(&t, |m| m.flag = nf);
                 self.after_mark();
             }
-            if ui.add(egui::Button::new(egui::RichText::new("탈락 X").color(REJECT)).selected(it.marks.flag == Flag::Reject)).clicked() {
+            if ui.add(egui::Button::new(egui::RichText::new(tr("탈락 X", "Reject X")).color(REJECT)).selected(it.marks.flag == Flag::Reject)).clicked() {
                 let nf = if it.marks.flag == Flag::Reject { Flag::None } else { Flag::Reject };
                 self.edit_marks(&t, |m| m.flag = nf);
                 self.after_mark();
@@ -1213,7 +1340,7 @@ impl App {
         ui.separator();
 
         // 이름 바꾸기
-        ui.strong("이름 바꾸기 (F2)");
+        ui.strong(tr("이름 바꾸기 (F2)", "Rename (F2)"));
         if self.rename_for != Some(i) {
             self.rename_for = Some(i);
             self.rename_buf = it.marks.new_stem.clone().unwrap_or_else(|| it.stem());
@@ -1243,24 +1370,24 @@ impl App {
             }
             self.rename_buf = self.items[i].marks.new_stem.clone().unwrap_or_else(|| it.stem());
         }
-        ui.small("실제 이름은 '적용하기'에서 바뀝니다. 내보낼 때 규칙 이름도 쓸 수 있어요.");
+        ui.small(tr("실제 이름은 '적용하기'에서 바뀌어요. 내보낼 때 규칙 이름도 쓸 수 있어요.", "The file is renamed when you Apply. You can also use a naming rule on export."));
         ui.separator();
 
         if it.kind.is_video() {
             self.ranges_panel(ui, i);
         }
         // 예약된 작업
-        ui.strong("예약된 작업");
+        ui.strong(tr("예약된 작업", "Pending"));
         let m = self.items[i].marks.clone();
         if !m.has_file_ops() && m.rating == it.saved_marks.rating && m.flag == it.saved_marks.flag {
-            ui.weak("없음");
+            ui.weak(tr("없음", "None"));
         }
         if m.rating != it.saved_marks.rating || m.flag != it.saved_marks.flag {
-            ui.label("• 별점/플래그를 XMP 사이드카에 기록");
+            ui.label(tr("• 별점/플래그를 XMP 사이드카에 기록", "• Write rating / flag to XMP sidecar"));
         }
         if let Some(n) = &m.new_stem {
             ui.horizontal(|ui| {
-                ui.label(format!("• 이름 → {n}.{ext}"));
+                ui.label(t!("• 이름 → {n}.{ext}", "• Rename → {n}.{ext}"));
                 if ui.small_button("x").clicked() {
                     self.edit_marks(&[i], |m| m.new_stem = None);
                 }
@@ -1268,7 +1395,7 @@ impl App {
         }
         if let Some(s) = m.move_to {
             ui.horizontal(|ui| {
-                ui.colored_label(MOVE, format!("• 이동 → {} {}", s + 1, fav_name(&self.cfg, s)));
+                ui.colored_label(MOVE, t!("• 이동 → {} {}", "• Move → {} {}", s + 1, fav_name(&self.cfg, s)));
                 if ui.small_button("x").clicked() {
                     self.edit_marks(&[i], |m| m.move_to = None);
                 }
@@ -1276,7 +1403,7 @@ impl App {
         }
         for &s in &m.copy_to {
             ui.horizontal(|ui| {
-                ui.colored_label(COPY, format!("• 복사 → {} {}", s + 1, fav_name(&self.cfg, s)));
+                ui.colored_label(COPY, t!("• 복사 → {} {}", "• Copy → {} {}", s + 1, fav_name(&self.cfg, s)));
                 if ui.small_button("x").clicked() {
                     self.edit_marks(&[i], |m| m.copy_to.retain(|&x| x != s));
                 }
@@ -1331,13 +1458,13 @@ impl App {
                         badges.push_str("▶ ");
                     }
                     if it.marks.move_to.is_some() {
-                        badges.push_str("이동 ");
+                        badges.push_str(tr("이동 ", "Move "));
                     }
                     if !it.marks.copy_to.is_empty() {
-                        badges.push_str("복사 ");
+                        badges.push_str(tr("복사 ", "Copy "));
                     }
                     if it.marks.new_stem.is_some() {
-                        badges.push_str("이름");
+                        badges.push_str(tr("이름", "Name"));
                     }
                     if !badges.is_empty() {
                         p.text(img_rect.left_top() + Vec2::new(5.0, 4.0), egui::Align2::LEFT_TOP, badges, egui::FontId::proportional(12.0), Color32::WHITE);
@@ -1347,7 +1474,7 @@ impl App {
                         p.text(img_rect.right_top() + Vec2::new(-6.0, 4.0), egui::Align2::RIGHT_TOP, s, egui::FontId::proportional(13.0), c);
                     }
                     let stars = "★".repeat(it.marks.rating as usize);
-                    p.text(Pos2::new(rect.left() + 3.0, rect.bottom() - 9.0), egui::Align2::LEFT_CENTER, stars, egui::FontId::proportional(11.0), ACCENT);
+                    p.text(Pos2::new(rect.left() + 3.0, rect.bottom() - 9.0), egui::Align2::LEFT_CENTER, stars, egui::FontId::proportional(11.0), STAR);
                     p.text(Pos2::new(rect.right() - 3.0, rect.bottom() - 9.0), egui::Align2::RIGHT_CENTER, truncate(&it.file_name(), 14), egui::FontId::proportional(10.0), Color32::LIGHT_GRAY);
                     if resp.clicked() {
                         clicked = Some((pos, ui.input(|i| i.modifiers)));
@@ -1382,8 +1509,24 @@ impl App {
 
     fn center(&mut self, ui: &mut egui::Ui) {
         let Some(i) = self.cur_item() else {
-            ui.centered_and_justified(|ui| {
-                ui.label(if self.folder.is_none() { "왼쪽에서 폴더를 여세요" } else { "표시할 파일이 없습니다 (필터 확인)" });
+            ui.vertical_centered(|ui| {
+                ui.add_space(ui.available_height() * 0.35);
+                if self.folder.is_none() {
+                    if let Some(l) = &self.logo {
+                        ui.add(egui::Image::new(l).fit_to_exact_size(Vec2::splat(56.0)));
+                    }
+                    ui.label(egui::RichText::new(tr("촬영 폴더를 열어 시작해요", "Open a footage folder to start")).size(16.0).strong());
+                    ui.label(egui::RichText::new(tr("사진·영상을 빠르게 훑고 고른 다음, 한 번에 정리해요", "Skim photos and videos, pick, then organize in one go")).color(crate::theme::TEXT2));
+                    ui.add_space(8.0);
+                    if ui.add(crate::theme::primary(tr("폴더 열기", "Open folder"))).clicked() {
+                        if let Some(d) = rfd::FileDialog::new().pick_folder() {
+                            self.open_folder(d);
+                        }
+                    }
+                } else {
+                    ui.label(egui::RichText::new(tr("표시할 파일이 없어요", "No files to show")).size(15.0).strong());
+                    ui.label(egui::RichText::new(tr("위쪽 필터를 확인해 보세요", "Check the filters at the top")).color(crate::theme::TEXT2));
+                }
             });
             return;
         };
@@ -1448,14 +1591,14 @@ impl App {
         let painter = ui.painter_at(avail);
         painter.rect_filled(img_rect, 0.0, Color32::BLACK);
         if !self.ffmpeg_ok {
-            painter.text(img_rect.center(), egui::Align2::CENTER_CENTER, "ffmpeg 가 필요합니다", egui::FontId::proportional(16.0), REJECT);
+            painter.text(img_rect.center(), egui::Align2::CENTER_CENTER, tr("ffmpeg 가 필요해요", "ffmpeg is required"), egui::FontId::proportional(16.0), REJECT);
             return;
         }
         let info = self.cur_info().cloned();
         let Some(info) = info else {
             let msg = match self.probes.get(&it.path) {
                 Some(Err(e)) => e.clone(),
-                _ => "영상 정보 읽는 중…".into(),
+                _ => tr("영상 정보 읽는 중…", "Reading video info…").into(),
             };
             if let Some(t) = self.thumbs.get(&it.path) {
                 painter.image(t.id(), fit(t.size_vec2(), img_rect), Rect::from_min_max(Pos2::ZERO, Pos2::new(1.0, 1.0)), Color32::WHITE);
@@ -1531,15 +1674,15 @@ impl App {
             }
         }
         let shown = if self.vs.tex.is_some() {
-            format!("{} {}", fmt_time(self.vs.tex_t), if self.vs.tex_exact { "정확" } else { "키프레임" })
+            format!("{} {}", fmt_time(self.vs.tex_t), if self.vs.tex_exact { tr("정확", "exact") } else { tr("키프레임", "keyframe") })
         } else {
             "…".into()
         };
         let mut speed = if self.vs.shuttle != 0.0 { format!("   ▶ {:+}x", self.vs.shuttle) } else { String::new() };
         if self.player.muted() {
-            speed.push_str("   음소거(Shift+M)");
+            speed.push_str(tr("   음소거(Shift+M)", "   muted (Shift+M)"));
         } else if info.has_audio && self.player.error.is_some() {
-            speed.push_str("   소리 장치 없음");
+            speed.push_str(tr("   소리 장치 없음", "   no audio device"));
         }
         painter.text(
             Pos2::new(bar.left(), bar.bottom() + 6.0),
@@ -1548,7 +1691,7 @@ impl App {
             egui::FontId::monospace(12.0),
             Color32::WHITE,
         );
-        painter.text(Pos2::new(bar.right(), bar.bottom() + 6.0), egui::Align2::RIGHT_TOP, format!("화면: {shown}   J K L · , . · I/O 구간 · M 마커"), egui::FontId::proportional(11.0), Color32::GRAY);
+        painter.text(Pos2::new(bar.right(), bar.bottom() + 6.0), egui::Align2::RIGHT_TOP, t!("화면: {shown}   J K L · , . · I/O 구간 · M 마커", "Shown: {shown}   J K L · , . · I/O ranges · M marker"), egui::FontId::proportional(11.0), Color32::GRAY);
     }
 
     /// 오디오 파형(구간별 최소/최대). 가장 큰 소리를 높이 꽉 차게 맞춘다.
@@ -1558,13 +1701,13 @@ impl App {
             painter.text(rect.center(), egui::Align2::CENTER_CENTER, m, egui::FontId::proportional(11.0), Color32::from_gray(110));
         };
         if !has_audio {
-            return msg("오디오 없음");
+            return msg(tr("오디오 없음", "No audio"));
         }
         let peaks = match self.waves.get(path) {
             Some(Ok(p)) if !p.is_empty() => p,
             Some(Ok(_)) => return,
             Some(Err(e)) => return msg(e),
-            None => return msg("파형 읽는 중…"),
+            None => return msg(tr("파형 읽는 중…", "Reading waveform…")),
         };
         let maxabs = peaks.iter().map(|(lo, hi)| lo.abs().max(hi.abs())).fold(0.0f32, f32::max).max(1e-4);
         let mid = rect.center().y;
@@ -1591,15 +1734,15 @@ impl App {
         let mut x = rect.left() + 10.0;
         let y = rect.top() + 10.0;
         if it.marks.rating > 0 {
-            p.text(Pos2::new(x, y), egui::Align2::LEFT_TOP, "★".repeat(it.marks.rating as usize), egui::FontId::proportional(22.0), ACCENT);
+            p.text(Pos2::new(x, y), egui::Align2::LEFT_TOP, "★".repeat(it.marks.rating as usize), egui::FontId::proportional(22.0), STAR);
             x += 22.0 * it.marks.rating as f32 + 8.0;
         }
         match it.marks.flag {
             Flag::Pick => {
-                p.text(Pos2::new(x, y), egui::Align2::LEFT_TOP, "채택", egui::FontId::proportional(20.0), PICK);
+                p.text(Pos2::new(x, y), egui::Align2::LEFT_TOP, tr("채택", "Pick"), egui::FontId::proportional(20.0), PICK);
             }
             Flag::Reject => {
-                p.text(Pos2::new(x, y), egui::Align2::LEFT_TOP, "탈락", egui::FontId::proportional(20.0), REJECT);
+                p.text(Pos2::new(x, y), egui::Align2::LEFT_TOP, tr("탈락", "Reject"), egui::FontId::proportional(20.0), REJECT);
             }
             Flag::None => {}
         }
@@ -1615,30 +1758,30 @@ impl App {
             ApplyStage::Closed => {}
             ApplyStage::Review(plan) => {
                 let plan = plan.clone();
-                ui.heading("적용하기 — 실행 전에 확인하세요");
-                ui.label("원본은 지금까지 바뀌지 않았습니다. '실행'을 눌러야 아래 작업이 진행됩니다.");
+                ui.heading(tr("적용하기 — 실행 전에 확인하세요", "Apply. Check before running"));
+                ui.label(tr("원본은 지금까지 바뀌지 않았어요. '실행'을 눌러야 아래 작업이 진행돼요.", "Nothing has been changed yet. The jobs below run only when you press 'Run'."));
                 ui.separator();
                 let mut replan = false;
-                replan |= ui.checkbox(&mut self.cfg.write_xmp, "별점·채택/탈락을 XMP 사이드카(.xmp)로 기록").changed();
-                ui.checkbox(&mut self.cfg.verify_copy, "복사 후 내용 검증(원본과 한 번 더 비교)");
-                ui.checkbox(&mut self.cfg.xml_on_apply, "프리미어·다빈치용 XML 도 같이 만들기 (고른 구간 I/O → 시퀀스)")
-                    .on_hover_text("옮기거나 복사한 뒤의 최종 위치로 XML 을 만듭니다. 복사한 클립은 사본을 가리킵니다.\n저장 위치: 파일을 보낸 즐겨찾기 폴더(없으면 지금 폴더)");
+                replan |= ui.checkbox(&mut self.cfg.write_xmp, tr("별점·채택/탈락을 XMP 사이드카(.xmp)로 기록", "Write ratings and pick/reject to XMP sidecars (.xmp)")).changed();
+                ui.checkbox(&mut self.cfg.verify_copy, tr("복사 후 내용 검증(원본과 한 번 더 비교)", "Verify copies (compare with the original again)"));
+                ui.checkbox(&mut self.cfg.xml_on_apply, tr("프리미어·다빈치용 XML 도 같이 만들기 (고른 구간 I/O → 시퀀스)", "Also create XML for Premiere / DaVinci (picked I/O ranges → sequence)"))
+                    .on_hover_text(tr("옮기거나 복사한 뒤의 최종 위치로 XML 을 만들어요. 복사한 클립은 사본을 가리켜요.\n저장 위치: 파일을 보낸 즐겨찾기 폴더(없으면 지금 폴더)", "The XML points to the final locations after moving or copying. Copied clips point to the copy.\nSaved in: the favorite folder the files went to (or the current folder)"));
                 ui.horizontal(|ui| {
-                    replan |= ui.checkbox(&mut self.cfg.use_rule, "내보낼 때(이동/복사) 이름 규칙 사용").changed();
+                    replan |= ui.checkbox(&mut self.cfg.use_rule, tr("내보낼 때(이동/복사) 이름 규칙 사용", "Use a naming rule when exporting (move / copy)")).changed();
                     let r = ui.add_enabled(self.cfg.use_rule, egui::TextEdit::singleline(&mut self.cfg.rename_rule).desired_width(320.0));
                     replan |= r.changed();
                 });
                 if self.cfg.use_rule {
                     ui.horizontal_wrapped(|ui| {
-                        ui.small("태그 넣기:");
-                        for (tag, desc) in apply::TAGS {
-                            if ui.small_button(*tag).on_hover_text(*desc).clicked() {
+                        ui.small(tr("태그 넣기:", "Insert tag:"));
+                        for (tag, desc) in apply::tags() {
+                            if ui.small_button(tag).on_hover_text(desc).clicked() {
                                 self.cfg.rename_rule.push_str(tag);
                                 replan = true;
                             }
                         }
                     });
-                    ui.small("직접 이름을 바꾼 파일은 직접 지은 이름이 우선합니다.");
+                    ui.small(tr("직접 이름을 바꾼 파일은 직접 지은 이름이 우선해요.", "Files you renamed yourself keep your name."));
                 }
                 ui.separator();
                 let copies: Vec<_> = plan.ops.iter().filter(|o| o.kind == apply::OpKind::Copy).collect();
@@ -1646,27 +1789,27 @@ impl App {
                 let renames = plan.ops.iter().filter(|o| o.kind == apply::OpKind::Rename).count();
                 let warn = plan.ops.iter().filter(|o| o.warning.is_some()).count();
                 ui.horizontal(|ui| {
-                    ui.label(format!("XMP 기록 {}개", plan.xmp_writes.len()));
+                    ui.label(t!("XMP 기록 {}개", "{} XMP writes", plan.xmp_writes.len()));
                     ui.separator();
-                    ui.colored_label(COPY, format!("복사 {}개 ({})", copies.len(), human_size(copies.iter().map(|o| o.size).sum())));
+                    ui.colored_label(COPY, t!("복사 {}개 ({})", "{} copies ({})", copies.len(), human_size(copies.iter().map(|o| o.size).sum())));
                     ui.separator();
-                    ui.colored_label(MOVE, format!("이동 {moves}개"));
+                    ui.colored_label(MOVE, t!("이동 {moves}개", "{moves} moves"));
                     ui.separator();
-                    ui.label(format!("이름 변경 {renames}개"));
+                    ui.label(t!("이름 변경 {renames}개", "{renames} renames"));
                     if warn > 0 {
                         ui.separator();
-                        ui.colored_label(ACCENT, format!("이름 겹침 {warn}개 (번호 붙임)"));
+                        ui.colored_label(ACCENT, t!("이름 겹침 {warn}개 (번호 붙임)", "{warn} name clashes (numbered)"));
                     }
                 });
                 for e in &plan.errors {
-                    ui.colored_label(REJECT, format!("[오류] {e} — 이 작업은 건너뜁니다"));
+                    ui.colored_label(REJECT, t!("[오류] {e} — 이 작업은 건너뛰어요", "[Error] {e}. This job is skipped"));
                 }
                 let footer_h = 44.0;
                 egui::ScrollArea::vertical().max_height(ui.available_height() - footer_h).auto_shrink([false, false]).show(ui, |ui| {
                     egui::Grid::new("plan").striped(true).num_columns(4).spacing([12.0, 4.0]).show(ui, |ui| {
-                        ui.strong("작업");
-                        ui.strong("원본");
-                        ui.strong("대상");
+                        ui.strong(tr("작업", "Job"));
+                        ui.strong(tr("원본", "Source"));
+                        ui.strong(tr("대상", "Target"));
                         ui.strong("");
                         ui.end_row();
                         for op in plan.ops.iter().take(2000) {
@@ -1679,7 +1822,7 @@ impl App {
                             ui.label(op.src.file_name().unwrap_or_default().to_string_lossy());
                             ui.label(op.dest.display().to_string());
                             match &op.warning {
-                                Some(w) => ui.colored_label(ACCENT, format!("[겹침] {w}")),
+                                Some(w) => ui.colored_label(ACCENT, t!("[겹침] {w}", "[Clash] {w}")),
                                 None => ui.label(""),
                             };
                             ui.end_row();
@@ -1689,14 +1832,14 @@ impl App {
                 ui.separator();
                 ui.horizontal(|ui| {
                     let n = plan.ops.len() + plan.xmp_writes.len();
-                    if ui.add_enabled(n > 0, egui::Button::new(egui::RichText::new(format!("실행 ({n}개 작업)")).strong())).clicked() {
+                    if ui.add_enabled(n > 0, egui::Button::new(egui::RichText::new(t!("실행 ({n}개 작업)", "Run ({n} jobs)")).strong())).clicked() {
                         self.store.save_config(&self.cfg);
                         let prog = Arc::new(Mutex::new(Progress::default()));
                         apply::execute(plan.clone(), self.items.clone(), self.cfg.verify_copy, prog.clone(), ctx.clone());
                         self.apply = ApplyStage::Running(prog);
                         return;
                     }
-                    if ui.button("취소 (Esc)").clicked() {
+                    if ui.button(tr("취소 (Esc)", "Cancel (Esc)")).clicked() {
                         self.apply = ApplyStage::Closed;
                     }
                 });
@@ -1707,11 +1850,11 @@ impl App {
             ApplyStage::Running(prog) => {
                 let prog = prog.clone();
                 let p = prog.lock().unwrap();
-                ui.heading(if p.finished { "완료" } else { "실행 중…" });
+                ui.heading(if p.finished { tr("완료", "Done") } else { tr("실행 중…", "Running…") });
                 let frac = if p.total_bytes > 0 { p.done_bytes as f32 / p.total_bytes as f32 } else if p.finished { 1.0 } else { 0.0 };
                 ui.add(egui::ProgressBar::new(frac).show_percentage().text(format!("{} / {}  {}", human_size(p.done_bytes), human_size(p.total_bytes), p.current)));
                 if p.failures > 0 {
-                    ui.colored_label(REJECT, format!("실패 {}건 — 실패한 항목은 표시가 남아 있어 다시 시도할 수 있습니다", p.failures));
+                    ui.colored_label(REJECT, t!("실패 {}건 — 실패한 항목은 표시가 남아 있어 다시 시도할 수 있어요", "{} failed. Failed items keep their marks so you can retry", p.failures));
                 }
                 egui::ScrollArea::vertical().max_height(ui.available_height() - 44.0).stick_to_bottom(true).auto_shrink([false, false]).show(ui, |ui| {
                     for l in &p.log {
@@ -1720,7 +1863,7 @@ impl App {
                 });
                 let finished = p.finished;
                 drop(p);
-                if finished && ui.button("닫기").clicked() {
+                if finished && ui.button(tr("닫기", "Close")).clicked() {
                     self.finish_apply(&prog);
                 }
             }
@@ -1758,7 +1901,7 @@ impl App {
             }
         }
         self.pending_dirty = Some(Instant::now());
-        self.status = format!("적용 완료: 성공 {} · 실패 {}{xml_note}", p.ok_items.len() + p.xmp_ok.len(), p.failures);
+        self.status = t!("적용 완료: 성공 {} · 실패 {}{xml_note}", "Applied: {} ok · {} failed{xml_note}", p.ok_items.len() + p.xmp_ok.len(), p.failures);
         drop(p);
         if !remove.is_empty() {
             let mut k = 0;
@@ -1782,29 +1925,36 @@ impl App {
 
     fn help_window(&mut self, ctx: &egui::Context) {
         let mut open = self.show_help;
-        egui::Window::new("단축키").open(&mut open).resizable(false).show(ctx, |ui| {
+        egui::Window::new(tr("도움말 · 단축키", "Help · shortcuts")).open(&mut open).resizable(false).show(ctx, |ui| {
+            ui.horizontal(|ui| {
+                if ui.button(tr("처음 안내 보기", "Show the welcome guide")).clicked() {
+                    self.show_welcome = true;
+                }
+                ui.weak(tr("버튼에 마우스를 올리면 설명이 나와요", "Hover over buttons for hints"));
+            });
+            ui.separator();
             egui::Grid::new("keys").num_columns(2).spacing([16.0, 4.0]).show(ui, |ui| {
                 for (k, d) in [
-                    ("← →", "이전/다음 파일"),
-                    ("1~5 / 0", "별점 / 별점 지우기"),
-                    ("P / X / U", "채택 / 탈락 / 플래그 지우기"),
-                    ("Alt+1~9", "즐겨찾기 폴더로 이동 예약(다시 누르면 취소)"),
-                    ("Ctrl+Alt+1~9", "즐겨찾기 폴더로 복사 예약"),
-                    ("Alt+0 / Ctrl+Alt+0", "이동 / 복사 예약 지우기"),
-                    ("F2", "이름 바꾸기"),
-                    ("Ctrl+Z", "되돌리기"),
-                    ("Ctrl+클릭 / Shift+클릭", "여러 개 선택 → 한꺼번에 적용"),
-                    ("Ctrl+A / Esc", "전체 선택 / 선택 해제"),
-                    ("J K L", "뒤로 / 정지 / 앞으로 (반복하면 2배씩, 2배 이상은 키프레임만)"),
-                    ("Space", "재생/정지 (1배속, 소리 포함)"),
-                    ("I / O", "구간 시작 / 끝 (한 클립에 여러 구간 가능)"),
-                    ("M", "마커 (메모는 오른쪽 패널)"),
-                    ("Ctrl+Shift+X", "이 클립의 구간 모두 지우기"),
-                    ("Shift+M", "음소거 켜기/끄기"),
-                    ("T / Y / B", "테크니컬 LUT / 룩 LUT / 보정 켜기·끄기 (화면에만)"),
-                    (", .", "한 프레임 이동 (Shift = 1초)"),
-                    ("타임라인 드래그", "빠른 탐색(키프레임) → 놓으면 정확한 프레임"),
-                    ("Ctrl+Enter", "적용하기 화면"),
+                    ("← →", tr("이전/다음 파일", "Previous / next file")),
+                    ("1~5 / 0", tr("별점 / 별점 지우기", "Rating / clear rating")),
+                    ("P / X / U", tr("채택 / 탈락 / 플래그 지우기", "Pick / reject / clear flag")),
+                    ("Alt+1~9", tr("즐겨찾기 폴더로 이동 예약(다시 누르면 취소)", "Mark to move to a favorite folder (press again to cancel)")),
+                    ("Ctrl+Alt+1~9", tr("즐겨찾기 폴더로 복사 예약", "Mark to copy to a favorite folder")),
+                    ("Alt+0 / Ctrl+Alt+0", tr("이동 / 복사 예약 지우기", "Clear move / copy marks")),
+                    ("F2", tr("이름 바꾸기", "Rename")),
+                    ("Ctrl+Z", tr("되돌리기", "Undo")),
+                    (tr("Ctrl+클릭 / Shift+클릭", "Ctrl+click / Shift+click"), tr("여러 개 선택 → 한꺼번에 적용", "Select several → shortcuts apply to all")),
+                    ("Ctrl+A / Esc", tr("전체 선택 / 선택 해제", "Select all / clear selection")),
+                    ("J K L", tr("뒤로 / 정지 / 앞으로 (반복하면 2배씩, 2배 이상은 키프레임만)", "Back / stop / forward (press again for 2x, 4x… keyframes only from 2x)")),
+                    ("Space", tr("재생/정지 (1배속, 소리 포함)", "Play / stop (1x, with sound)")),
+                    ("I / O", tr("구간 시작 / 끝 (한 클립에 여러 구간 가능)", "Range in / out (several per clip)")),
+                    ("M", tr("마커 (메모는 오른쪽 패널)", "Marker (note on the right panel)")),
+                    ("Ctrl+Shift+X", tr("이 클립의 구간 모두 지우기", "Clear all ranges of this clip")),
+                    ("Shift+M", tr("음소거 켜기/끄기", "Mute on / off")),
+                    ("T / Y / B", tr("테크니컬 LUT / 룩 LUT / 보정 켜기·끄기 (화면에만)", "Technical LUT / look LUT / adjust on·off (screen only)")),
+                    (", .", tr("한 프레임 이동 (Shift = 1초)", "One frame (Shift = 1 second)")),
+                    (tr("타임라인 드래그", "Drag the timeline"), tr("빠른 탐색(키프레임) → 놓으면 정확한 프레임", "Fast seek (keyframes) → exact frame on release")),
+                    ("Ctrl+Enter", tr("적용하기 화면", "Apply screen")),
                 ] {
                     ui.monospace(k);
                     ui.label(d);
@@ -1844,6 +1994,8 @@ impl eframe::App for App {
         self.help_window(&ctx);
         self.grade_window(&ctx);
         self.xml_window(&ctx);
+        self.options_window(&ctx);
+        self.welcome_window(&ctx);
         if self.grade_dirty {
             ctx.request_repaint();
         }
@@ -1900,7 +2052,7 @@ fn fav_name(cfg: &Config, s: usize) -> String {
 }
 
 fn toggle_chip(ui: &mut egui::Ui, v: &mut bool, label: &str) -> bool {
-    let r = ui.add(egui::Button::new(label).selected(*v));
+    let r = crate::theme::chip(ui, *v, label);
     if r.clicked() {
         *v = !*v;
         true

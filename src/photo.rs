@@ -50,8 +50,8 @@ pub fn load_preview(p: &Path, raw: bool, max_side: u32) -> Result<DynamicImage, 
         let best = cands
             .iter()
             .max_by_key(|(_, w, h)| (*w as u64) * (*h as u64))
-            .ok_or("RAW 안에서 내장 미리보기를 찾지 못했습니다")?;
-        decode_jpeg_at(&buf, best.0).ok_or("내장 미리보기 디코딩 실패")?
+            .ok_or(crate::i18n::tr("RAW 안에서 내장 미리보기를 찾지 못했어요", "No embedded preview found in the RAW file"))?;
+        decode_jpeg_at(&buf, best.0).ok_or(crate::i18n::tr("내장 미리보기 디코딩 실패", "Failed to decode the embedded preview"))?
     } else {
         image::open(p).map_err(|e| e.to_string())?
     };
