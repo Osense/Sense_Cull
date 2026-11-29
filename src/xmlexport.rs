@@ -4,7 +4,8 @@
 //! - 고른 구간(인/아웃)을 순서대로 이어 붙인 **시퀀스**
 //! - 클립 마커(메모 포함)
 //! - 색 라벨(프리미어 라벨 색), 별점(코멘트), 원본 타임코드
-//! - 키워드가 있으면 키워드별 빈(bin)에 마스터 클립
+//! - 푸티지(마스터 클립): 첫 구간이 인/아웃, 모든 구간이 길이 있는 마커. 키워드가 있으면 키워드별 빈(bin)
+//! - "구간 (서브클립)" 빈: 고른 구간마다 서브클립
 //!
 //! 가 만들어진다. 원본 영상은 XML 안의 경로로 프리미어가 직접 찾아 연결한다(프록시 불필요).
 
@@ -131,43 +132,99 @@ fn comment_xml(c: &Clip) -> String {
     if parts.is_empty() { String::new() } else { format!("<comments><mastercomment1>{}</mastercomment1></comments>", esc(&parts.join("  "))) }
 }
 
-/// 키워드 빈: 클립은 첫 번째 키워드의 빈에 마스터 클립으로 들어간다.
+/// 클립 안 프레임 범위(인, 아웃)
+fn frame_range(r: &Range, rate: Rate, total: i64) -> (i64, i64) {
+    let fin = rate.frames(r.start).min(total - 1);
+    let fout = rate.frames(r.end).clamp(fin + 1, total);
+    (fin, fout)
+}
+
+/// 빈(bin) 안에 들어갈 클립 하나. `sub` 가 있으면 그 구간만 쓰는 서브클립.
+fn bin_clip(ci: usize, c: &Clip, defined: &mut [bool], sub: Option<(usize, i64, i64)>, extra: &str) -> String {
+    let r = Rate::from_fps(c.info.fps);
+    let total = r.frames(c.info.duration).max(1);
+    let master = format!("masterclip-{}", ci + 1);
+    let fname = file_name(c);
+    let file = file_xml(ci, c, defined);
+    let (id, name, ismaster, inout, subinfo) = match sub {
+        None => {
+            // 푸티지 자체의 인/아웃: 첫 구간(시간 순). 구간이 없으면 표시 안 함.
+            let io = clip_ranges(c, false).first().map(|x| frame_range(x, r, total)).map(|(i, o)| format!("<in>{i}</in><out>{o}</out>")).unwrap_or_default();
+            (master.clone(), fname.clone(), "TRUE", io, String::new())
+        }
+        Some((k, i, o)) => (
+            format!("subclip-{}-{k}", ci + 1),
+            format!("{fname} ({k})"),
+            "FALSE",
+            format!("<in>{i}</in><out>{o}</out>"),
+            format!("<subclipinfo><startoffset>{i}</startoffset><endoffset>{}</endoffset></subclipinfo>", total - o),
+        ),
+    };
+    let name = esc(&name);
+    let audio = if c.info.has_audio {
+        format!("<audio><track><clipitem id=\"{id}-a\"><masterclipid>{master}</masterclipid><name>{name}</name>{}{inout}<file id=\"file-{}\"/>{subinfo}<sourcetrack><mediatype>audio</mediatype><trackindex>1</trackindex></sourcetrack></clipitem></track></audio>", r.xml(), ci + 1)
+    } else {
+        String::new()
+    };
+    format!(
+        "<clip id=\"{id}\" explodedTracks=\"true\"><masterclipid>{master}</masterclipid><ismasterclip>{ismaster}</ismasterclip><duration>{total}</duration>{}{inout}<name>{name}</name>{}{}<media><video><track><clipitem id=\"{id}-v\"><masterclipid>{master}</masterclipid><name>{name}</name>{}{inout}{file}{subinfo}</clipitem></track></video>{audio}</media>{extra}</clip>",
+        r.xml(),
+        labels_xml(c),
+        comment_xml(c),
+        r.xml()
+    )
+}
+
+/// 푸티지에 붙일 마커: 고른 구간마다 길이 있는 마커("구간 1"…) + 찍어 둔 마커
+fn master_markers(c: &Clip) -> String {
+    let r = Rate::from_fps(c.info.fps);
+    let total = r.frames(c.info.duration).max(1);
+    let mut x = String::new();
+    for (k, rg) in clip_ranges(c, false).iter().enumerate() {
+        let (i, o) = frame_range(rg, r, total);
+        let _ = write!(x, "<marker><name>{}</name><comment></comment><in>{i}</in><out>{o}</out></marker>", esc(&t!("구간 {}", "Range {}", k + 1)));
+    }
+    for m in &c.markers {
+        let label = if m.note.trim().is_empty() { crate::i18n::tr("마커", "Marker").to_string() } else { m.note.trim().to_string() };
+        let _ = write!(x, "<marker><name>{}</name><comment>{}</comment><in>{}</in><out>-1</out></marker>", esc(&label), esc(m.note.trim()), r.frames(m.t));
+    }
+    x
+}
+
+/// 빈 구성:
+/// - 푸티지(마스터 클립): 키워드가 있으면 첫 키워드 빈, 없으면 '쎈스컬 클립' 빈. 첫 구간이 인/아웃으로, 모든 구간이 길이 있는 마커로 들어간다.
+/// - '구간 (서브클립)' 빈: 고른 구간마다 서브클립 하나(그 구간만 인/아웃).
 fn bins_xml(clips: &[Clip], defined: &mut [bool]) -> String {
+    let plain = crate::i18n::tr("쎈스컬 클립", "Sense Cull clips").to_string();
     let mut order: Vec<String> = vec![];
     for c in clips {
-        if let Some(k) = c.keywords.first() {
-            if !order.contains(k) {
-                order.push(k.clone());
-            }
+        let k = c.keywords.first().cloned().unwrap_or_else(|| plain.clone());
+        if !order.contains(&k) {
+            order.push(k);
         }
     }
     let mut x = String::new();
     for k in order {
         let mut kids = String::new();
         for (ci, c) in clips.iter().enumerate() {
-            if c.keywords.first() != Some(&k) {
+            if c.keywords.first().unwrap_or(&plain) != &k {
                 continue;
             }
-            let r = Rate::from_fps(c.info.fps);
-            let total = r.frames(c.info.duration).max(1);
-            let name = esc(&file_name(c));
-            let master = format!("masterclip-{}", ci + 1);
-            let file = file_xml(ci, c, defined);
-            let audio = if c.info.has_audio {
-                format!("<audio><track><clipitem id=\"{master}-a\"><masterclipid>{master}</masterclipid><name>{name}</name>{}<file id=\"file-{}\"/><sourcetrack><mediatype>audio</mediatype><trackindex>1</trackindex></sourcetrack></clipitem></track></audio>", r.xml(), ci + 1)
-            } else {
-                String::new()
-            };
-            let _ = write!(
-                kids,
-                "<clip id=\"{master}\" explodedTracks=\"true\"><masterclipid>{master}</masterclipid><ismasterclip>TRUE</ismasterclip><duration>{total}</duration>{}<name>{name}</name>{}{}<media><video><track><clipitem id=\"{master}-v\"><masterclipid>{master}</masterclipid><name>{name}</name>{}{file}</clipitem></track></video>{audio}</media></clip>",
-                r.xml(),
-                labels_xml(c),
-                comment_xml(c),
-                r.xml()
-            );
+            kids.push_str(&bin_clip(ci, c, defined, None, &master_markers(c)));
         }
         let _ = write!(x, "<bin><name>{}</name><children>{kids}</children></bin>\n", esc(&k));
+    }
+    let mut subs = String::new();
+    for (ci, c) in clips.iter().enumerate() {
+        let r = Rate::from_fps(c.info.fps);
+        let total = r.frames(c.info.duration).max(1);
+        for (k, rg) in clip_ranges(c, false).iter().enumerate() {
+            let (i, o) = frame_range(rg, r, total);
+            subs.push_str(&bin_clip(ci, c, defined, Some((k + 1, i, o)), ""));
+        }
+    }
+    if !subs.is_empty() {
+        let _ = write!(x, "<bin><name>{}</name><children>{subs}</children></bin>\n", esc(crate::i18n::tr("구간 (서브클립)", "Ranges (subclips)")));
     }
     x
 }
@@ -295,11 +352,18 @@ mod tests {
         assert_eq!(x.matches("<pathurl>").count(), 2);
         assert!(x.contains("<file id=\"file-1\"/>"));
         // 마커는 구간 안에 있는 것만, 특수문자 이스케이프
-        assert_eq!(x.matches("웃음 &lt;좋음&gt;</name>").count(), 2); // a 1구간 + b 전체
+        assert_eq!(x.matches("웃음 &lt;좋음&gt;</name>").count(), 4); // 시퀀스(a 1구간 + b 전체) + 푸티지 2개
         assert!(x.contains("premiereTrackType=\"Stereo\""));
         assert_eq!(count(&clips, false), 2);
         assert!(x.starts_with("<?xml"));
-        assert!(!x.contains("<bin>"));
+        // 키워드가 없으면 '쎈스컬 클립' 빈에 푸티지, 구간마다 서브클립
+        assert!(x.contains("<bin><name>쎈스컬 클립</name>") || x.contains("<bin><name>Sense Cull clips</name>"));
+        // 푸티지 a: 첫 구간이 인/아웃, 두 구간 모두 길이 있는 마커
+        assert!(x.contains("<ismasterclip>TRUE</ismasterclip><duration>599</duration><rate><timebase>30</timebase><ntsc>TRUE</ntsc></rate><in>30</in><out>90</out>"), "{x}");
+        assert!(x.contains("<in>150</in><out>180</out></marker>"));
+        // 서브클립 2개(a 의 구간), b 는 구간이 없어 서브클립 없음
+        assert_eq!(x.matches("<ismasterclip>FALSE</ismasterclip>").count(), 2);
+        assert!(x.contains("<subclipinfo><startoffset>150</startoffset><endoffset>419</endoffset></subclipinfo>"));
     }
 
     #[test]
@@ -320,6 +384,8 @@ mod tests {
         let bin = x.find("<bin><name>인터뷰</name>").unwrap();
         assert!(bin < x.find("<sequence").unwrap());
         assert!(x[bin..].find("<pathurl>").unwrap() < x[bin..].find("</bin>").unwrap());
+        // 키워드 없는 b 는 '쎈스컬 클립' 빈, 서브클립 빈은 따로
+        assert_eq!(x.matches("<bin>").count(), 3);
         assert_eq!(x.matches("<pathurl>").count(), 2);
         assert!(x.contains("<string>01:00:00:00</string>"));
     }
