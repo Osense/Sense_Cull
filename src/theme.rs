@@ -78,6 +78,8 @@ pub fn apply(ctx: &egui::Context) {
         s.spacing.button_padding = egui::vec2(10.0, 4.0);
         s.spacing.window_margin = egui::Margin::same(14);
         s.spacing.interact_size.y = 24.0;
+        // 작은 안내 글씨가 너무 작아 읽기 힘들어서 키운다(기본 9 → 12)
+        s.text_styles.insert(egui::TextStyle::Small, egui::FontId::proportional(12.0));
     });
 }
 

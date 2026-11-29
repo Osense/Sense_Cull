@@ -13,6 +13,7 @@ mod loader;
 mod model;
 mod photo;
 mod scan;
+mod meta;
 mod scrub;
 mod theme;
 #[cfg(sc_libav)]
@@ -26,6 +27,18 @@ fn main() -> eframe::Result {
     let args: Vec<String> = std::env::args().collect();
     if args.len() == 3 && args[1] == "--speed" {
         speed(std::path::Path::new(&args[2]));
+        return Ok(());
+    }
+    // 촬영 정보 확인: sense_cull --meta 파일...
+    if args.len() >= 3 && args[1] == "--meta" {
+        for a in &args[2..] {
+            let p = std::path::Path::new(a);
+            if let Some(k) = model::Kind::from_path(p) {
+                let t = std::time::Instant::now();
+                let m = meta::read(p, k);
+                println!("{a} ({:.1} ms)\n  {m:?}", t.elapsed().as_secs_f64() * 1000.0);
+            }
+        }
         return Ok(());
     }
     if args.len() == 3 && args[1] == "--bench" {
