@@ -272,6 +272,8 @@ typedef struct ScAudio {
     int eof;
 } ScAudio;
 
+int sc_audio_channels(ScAudio *a) { return a ? a->out_ch : 0; }
+
 void sc_audio_close(ScAudio *a) {
     if (!a) return;
     swr_free(&a->swr);
@@ -304,6 +306,12 @@ ScAudio *sc_audio_open(const char *path, int out_rate, int out_ch, double *durat
     avcodec_parameters_to_context(a->cc, a->st->codecpar);
     a->cc->pkt_timebase = a->st->time_base;
     if ((r = avcodec_open2(a->cc, codec, NULL)) < 0) { set_err(err, errlen, "오디오 디코더 열기 실패", r); goto fail; }
+    // out_ch <= 0: 원본 채널 수 그대로(파형 피크 검사용 — 업/다운믹스로 레벨이 바뀌지 않게)
+    if (out_ch <= 0) {
+        out_ch = a->cc->ch_layout.nb_channels > 0 ? a->cc->ch_layout.nb_channels : 2;
+        if (out_ch > 8) out_ch = 8;
+        a->out_ch = out_ch;
+    }
     AVChannelLayout out_layout;
     av_channel_layout_default(&out_layout, out_ch);
     AVChannelLayout in_layout;

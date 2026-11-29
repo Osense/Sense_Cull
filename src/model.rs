@@ -47,6 +47,9 @@ pub enum Flag {
 pub struct Range {
     pub start: f64,
     pub end: f64,
+    /// 러프컷 순서(작을수록 앞). None 이면 정한 것들 뒤에 촬영 순서대로.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub order: Option<i64>,
 }
 
 /// 영상 안의 마커(초 + 메모)
@@ -72,12 +75,85 @@ pub struct Marks {
     /// 인/아웃 구간(영상). 파일 작업이 아니라 XML 내보내기용 표시.
     pub ranges: Vec<Range>,
     pub markers: Vec<Marker>,
+    /// 색 라벨 (라이트룸·프리미어·다빈치로 넘어감)
+    pub label: Option<Label>,
+    /// 키워드(인터뷰, B롤…). XML 에서 프리미어 빈(bin)으로 나뉜다.
+    pub keywords: Vec<String>,
+}
+
+/// 색 라벨. 라이트룸 단축키처럼 6 빨강 · 7 노랑 · 8 초록 · 9 파랑, 보라는 버튼으로.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub enum Label {
+    Red,
+    Yellow,
+    Green,
+    Blue,
+    Purple,
+}
+
+impl Label {
+    pub const ALL: [Label; 5] = [Label::Red, Label::Yellow, Label::Green, Label::Blue, Label::Purple];
+    /// XMP xmp:Label 값(라이트룸·브리지 기본 이름)
+    pub fn xmp(self) -> &'static str {
+        match self {
+            Label::Red => "Red",
+            Label::Yellow => "Yellow",
+            Label::Green => "Green",
+            Label::Blue => "Blue",
+            Label::Purple => "Purple",
+        }
+    }
+    pub fn from_xmp(s: &str) -> Option<Label> {
+        Label::ALL.into_iter().find(|l| l.xmp().eq_ignore_ascii_case(s.trim()))
+    }
+    /// 프리미어 FCP XML 라벨 이름
+    pub fn premiere(self) -> &'static str {
+        match self {
+            Label::Red => "Rose",
+            Label::Yellow => "Yellow",
+            Label::Green => "Forest",
+            Label::Blue => "Cerulean",
+            Label::Purple => "Violet",
+        }
+    }
+    pub fn name(self) -> &'static str {
+        use crate::i18n::tr;
+        match self {
+            Label::Red => tr("빨강", "Red"),
+            Label::Yellow => tr("노랑", "Yellow"),
+            Label::Green => tr("초록", "Green"),
+            Label::Blue => tr("파랑", "Blue"),
+            Label::Purple => tr("보라", "Purple"),
+        }
+    }
+    pub fn key(self) -> &'static str {
+        match self {
+            Label::Red => "6",
+            Label::Yellow => "7",
+            Label::Green => "8",
+            Label::Blue => "9",
+            Label::Purple => "",
+        }
+    }
+    pub fn rgb(self) -> [u8; 3] {
+        match self {
+            Label::Red => [235, 87, 87],
+            Label::Yellow => [242, 201, 76],
+            Label::Green => [111, 207, 151],
+            Label::Blue => [86, 156, 245],
+            Label::Purple => [154, 132, 255],
+        }
+    }
 }
 
 impl Marks {
     /// '적용하기'로 실제 바꿀 것이 있는지(구간·마커는 제외)
     pub fn needs_apply(&self, saved: &Marks) -> bool {
-        self.has_file_ops() || self.rating != saved.rating || self.flag != saved.flag
+        self.has_file_ops() || self.xmp_differs(saved)
+    }
+    /// XMP 사이드카에 쓸 값(별점·플래그·라벨·키워드)이 바뀌었는지
+    pub fn xmp_differs(&self, saved: &Marks) -> bool {
+        self.rating != saved.rating || self.flag != saved.flag || self.label != saved.label || self.keywords != saved.keywords
     }
     pub fn has_file_ops(&self) -> bool {
         self.new_stem.is_some() || self.move_to.is_some() || !self.copy_to.is_empty()

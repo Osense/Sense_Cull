@@ -12,6 +12,41 @@ use chrono::NaiveDateTime;
 use std::io::{Read, Seek, SeekFrom};
 use std::path::Path;
 
+/// 원본 타임코드(파일 첫 프레임)
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Timecode {
+    /// 첫 프레임의 타임코드(프레임 수)
+    pub frame: u64,
+    /// 타임코드 기준 속도(정수, 29.97 → 30)
+    pub fps: u32,
+    pub drop: bool,
+}
+
+impl Timecode {
+    /// 첫 프레임에서 `offset` 프레임 지난 곳의 HH:MM:SS:FF (드롭 프레임은 ;)
+    pub fn string(&self, offset: u64) -> String {
+        let fps = self.fps.max(1) as u64;
+        let mut f = self.frame + offset;
+        if self.drop && (fps == 30 || fps == 60) {
+            // 드롭 프레임: 10분마다 빼지 않고 매분 첫 2(또는 4) 프레임 번호를 건너뜀
+            let d = if fps == 30 { 2 } else { 4 };
+            let per10 = fps * 600 - d * 9;
+            let per1 = fps * 60 - d;
+            let tens = f / per10;
+            let rem = f % per10;
+            f += d * 9 * tens + if rem > d { d * ((rem - d) / per1) } else { 0 };
+        }
+        let ff = f % fps;
+        let s = f / fps;
+        format!("{:02}:{:02}:{:02}{}{:02}", (s / 3600) % 24, (s / 60) % 60, s % 60, if self.drop { ';' } else { ':' }, ff)
+    }
+    /// 영상 위치(초) → 그 위치의 타임코드
+    pub fn at(&self, secs: f64, video_fps: f64) -> String {
+        let fps = if video_fps > 0.0 { video_fps } else { self.fps as f64 };
+        self.string((secs.max(0.0) * fps).round() as u64)
+    }
+}
+
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct Meta {
     /// 실제 촬영 시각(카메라 기록). 없으면 None → 수정 시각을 쓴다.
@@ -29,6 +64,7 @@ pub struct Meta {
     pub fps: f64,
     /// 짧은 코덱 이름 (H264, HEVC, ProRes…)
     pub codec: String,
+    pub timecode: Option<Timecode>,
 }
 
 impl Meta {
@@ -100,6 +136,7 @@ impl Meta {
         if self.width == 0 { self.width = o.width; self.height = o.height; }
         if self.fps <= 0.0 { self.fps = o.fps; }
         if self.codec.is_empty() { self.codec = o.codec; }
+        if self.timecode.is_none() { self.timecode = o.timecode; }
     }
 }
 
@@ -249,6 +286,12 @@ fn read_video(p: &Path) -> Option<Meta> {
                     if m.width == 0 {
                         (m.width, m.height, m.fps, m.codec) = t;
                     }
+                } else if let Some((tc, off)) = tmcd_track(b) {
+                    // 타임코드 샘플(4바이트 프레임 번호)은 mdat 안에 있다
+                    let mut buf = [0u8; 4];
+                    if m.timecode.is_none() && f.seek(SeekFrom::Start(off)).is_ok() && f.read_exact(&mut buf).is_ok() {
+                        m.timecode = Some(Timecode { frame: u32::from_be_bytes(buf) as u64, ..tc });
+                    }
                 }
             }
             b"udta" => m.merge(udta(b)),
@@ -351,6 +394,26 @@ fn video_track(trak: &[u8]) -> Option<(u32, u32, f64, String)> {
         }
     }
     Some((w, h, fps, codec_name(&fourcc)))
+}
+
+/// 타임코드 트랙이면 (속도·드롭 정보, 첫 샘플 위치)
+fn tmcd_track(trak: &[u8]) -> Option<(Timecode, u64)> {
+    let mdia = child(trak, &[b"mdia"])?;
+    let hdlr = child(mdia, &[b"hdlr"])?;
+    if hdlr.get(8..12)? != b"tmcd" {
+        return None;
+    }
+    let stbl = child(mdia, &[b"minf", b"stbl"])?;
+    let stsd = child(stbl, &[b"stsd"])?;
+    // stsd 항목: size(4) 'tmcd'(4) reserved(6) dref(2) reserved(4) flags(4) timescale(4) frameDuration(4) numberOfFrames(1)
+    let e = stsd.get(8..)?;
+    if e.get(4..8)? != b"tmcd" {
+        return None;
+    }
+    let flags = be32(e, 20)?;
+    let nf = *e.get(32)? as u32;
+    let off = if let Some(stco) = child(stbl, &[b"stco"]) { be32(stco, 8)? as u64 } else { be64(child(stbl, &[b"co64"])?, 8)? };
+    Some((Timecode { frame: 0, fps: nf.max(1), drop: flags & 1 != 0 }, off))
 }
 
 fn codec_name(f: &[u8; 4]) -> String {
@@ -500,6 +563,16 @@ mod tests {
         assert_eq!(tidy_make("SONY"), "Sony");
         let m = Meta { make: "Panasonic".into(), model: "DC-S5M2X".into(), ..Default::default() };
         assert_eq!(m.camera_full(), "Panasonic DC-S5M2X");
+    }
+
+    #[test]
+    fn timecode() {
+        let t = Timecode { frame: 0, fps: 30, drop: false };
+        assert_eq!(t.string(30 * 3600 + 15), "01:00:00:15");
+        let d = Timecode { frame: 0, fps: 30, drop: true };
+        assert_eq!(d.string(1800), "00:01:00;02"); // 1분째 00,01 건너뜀
+        assert_eq!(d.string(17982), "00:10:00;00");
+        assert_eq!(Timecode { frame: 25 * 60, fps: 25, drop: false }.at(1.0, 25.0), "00:01:01:00");
     }
 
     #[test]

@@ -34,6 +34,14 @@ pub struct Config {
     pub seen_welcome: bool,
     /// XML: 구간 없는 채택 클립은 통째로
     pub xml_whole: bool,
+    /// 최근 쓴 키워드(빠르게 다시 넣기)
+    pub recent_keywords: Vec<String>,
+    /// 장면 나누기: 촬영 간격이 이 분 이상이면 새 장면
+    pub scene_gap_min: u32,
+    /// 카드 가져오기 설정
+    pub import_dest: Option<PathBuf>,
+    pub import_backup: Option<PathBuf>,
+    pub import_rule: String,
 }
 
 impl Default for Config {
@@ -59,6 +67,11 @@ impl Default for Config {
             lang: String::new(),
             seen_welcome: false,
             xml_whole: true,
+            recent_keywords: vec!["인터뷰".into(), "B롤".into(), "드론".into(), "풍경".into(), "인물".into()],
+            scene_gap_min: 10,
+            import_dest: None,
+            import_backup: None,
+            import_rule: "{년}-{월}-{일}".into(),
         }
     }
 }

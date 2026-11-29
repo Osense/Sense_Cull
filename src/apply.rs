@@ -201,7 +201,7 @@ pub fn build_plan(items: &[MediaItem], opt: &PlanOptions) -> Plan {
 
     for (i, it) in items.iter().enumerate() {
         let m = &it.marks;
-        if opt.write_xmp && (m.rating != it.saved_marks.rating || m.flag != it.saved_marks.flag) {
+        if opt.write_xmp && m.xmp_differs(&it.saved_marks) {
             plan.xmp_writes.push(i);
         }
         if !m.has_file_ops() {
@@ -365,12 +365,12 @@ pub fn execute(plan: Plan, items: Vec<MediaItem>, verify: bool, prog: Arc<Mutex<
 
 /// FNV-1a 64 (외부 의존성 없이 빠른 검증용 해시)
 #[derive(Clone, Copy)]
-struct Fnv(u64);
+pub(crate) struct Fnv(pub u64);
 impl Fnv {
-    fn new() -> Self {
+    pub fn new() -> Self {
         Fnv(0xcbf29ce484222325)
     }
-    fn update(&mut self, b: &[u8]) {
+    pub fn update(&mut self, b: &[u8]) {
         let mut h = self.0;
         for &x in b {
             h ^= x as u64;
@@ -380,7 +380,7 @@ impl Fnv {
     }
 }
 
-fn hash_file(p: &Path) -> std::io::Result<u64> {
+pub(crate) fn hash_file(p: &Path) -> std::io::Result<u64> {
     let mut f = std::fs::File::open(p)?;
     let mut buf = vec![0u8; 4 << 20];
     let mut h = Fnv::new();

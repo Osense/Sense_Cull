@@ -189,12 +189,34 @@ fn feed(_: PathBuf, _: f64, _: u32, _: usize, s: Arc<Shared>, _: Arc<AtomicBool>
     s.feeding.store(false, Ordering::Relaxed);
 }
 
+/// 소리가 찢어졌다고(클리핑) 볼 기준. 리샘플링으로 조금 깎이므로 -0.13dBFS.
+pub const CLIP_LEVEL: f32 = 0.985;
+
+/// 클리핑 구간들 (시작, 끝) — 전체 길이 대비 0..1
+pub fn clip_regions(peaks: &[(f32, f32)]) -> Vec<(f64, f64)> {
+    let n = peaks.len().max(1) as f64;
+    let mut out: Vec<(f64, f64)> = vec![];
+    for (i, &(lo, hi)) in peaks.iter().enumerate() {
+        if lo.abs().max(hi.abs()) >= CLIP_LEVEL {
+            let (a, b) = (i as f64 / n, (i + 1) as f64 / n);
+            match out.last_mut() {
+                // 붙어 있거나 아주 가까우면(0.5% 이내) 한 구간으로
+                Some(l) if a - l.1 < 0.005 => l.1 = b,
+                _ => out.push((a, b)),
+            }
+        }
+    }
+    out
+}
+
 /// 파형 계산(백그라운드 스레드에서 호출). 오디오가 없으면 Err.
 pub fn waveform(path: &Path) -> Result<Peaks, String> {
     #[cfg(sc_libav)]
     {
         const RATE: u32 = 4000;
-        let mut dec = crate::libav::AudioDecoder::open(path, RATE, 1)?;
+        // 원본 채널 그대로 읽는다: 한쪽 채널만 찢어져도 피크 경고가 나오게(섞으면 레벨이 바뀜)
+        let mut dec = crate::libav::AudioDecoder::open(path, RATE, 0)?;
+        let ch = dec.channels();
         let total = (dec.duration * RATE as f64).max(1.0);
         let mut peaks = vec![(0f32, 0f32); WAVE_BINS];
         let mut buf = vec![0f32; 8192];
@@ -204,8 +226,8 @@ pub fn waveform(path: &Path) -> Result<Peaks, String> {
             if n == 0 {
                 break;
             }
-            for &v in &buf[..n] {
-                let b = ((idx as f64 / total) * WAVE_BINS as f64) as usize;
+            for &v in &buf[..n * ch] {
+                let b = (((idx / ch) as f64 / total) * WAVE_BINS as f64) as usize;
                 if let Some(p) = peaks.get_mut(b.min(WAVE_BINS - 1)) {
                     p.0 = p.0.min(v);
                     p.1 = p.1.max(v);
@@ -219,5 +241,31 @@ pub fn waveform(path: &Path) -> Result<Peaks, String> {
     {
         let _ = path;
         Err("파형은 ffmpeg 내장 빌드에서만".into())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn clips() {
+        let mut p = vec![(-0.2f32, 0.2f32); 1000];
+        p[100] = (-1.0, 0.99);
+        p[102] = (-0.5, 1.0);
+        p[800] = (-0.99, 0.3);
+        let r = super::clip_regions(&p);
+        assert_eq!(r.len(), 2);
+        assert!((r[0].0 - 0.1).abs() < 1e-9 && (r[0].1 - 0.103).abs() < 1e-9);
+    }
+
+    /// SC_WAVE=파일 cargo test wave_file -- --ignored --nocapture
+    #[test]
+    #[ignore]
+    fn wave_file() {
+        let p = std::env::var("SC_WAVE").unwrap();
+        let t = std::time::Instant::now();
+        let w = super::waveform(std::path::Path::new(&p));
+        let w = w.unwrap();
+        let max = w.iter().map(|(l, h)| l.abs().max(h.abs())).fold(0.0f32, f32::max);
+        println!("{} bins, max {max}, clips {:?}, {:?}", w.len(), super::clip_regions(&w).len(), t.elapsed());
     }
 }

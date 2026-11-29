@@ -105,6 +105,7 @@ extern "C" {
     fn sc_audio_seek(a: *mut ScAudio, t: f64) -> c_int;
     fn sc_audio_read(a: *mut ScAudio, out: *mut f32, max_frames: c_int) -> c_int;
     fn sc_audio_close(a: *mut ScAudio);
+    fn sc_audio_channels(a: *mut ScAudio) -> c_int;
 }
 
 /// 오디오 디코더: 원하는 샘플레이트·채널의 f32 로 변환해 준다.
@@ -126,7 +127,12 @@ impl AudioDecoder {
         if a.is_null() {
             return Err(cstr(&err));
         }
+        // channels 0 = 원본 채널 수
+        let channels = unsafe { sc_audio_channels(a) }.max(1) as usize;
         Ok(Self { a, channels, duration })
+    }
+    pub fn channels(&self) -> usize {
+        self.channels
     }
     pub fn seek(&mut self, t: f64) {
         unsafe { sc_audio_seek(self.a, t) };
