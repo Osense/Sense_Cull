@@ -34,7 +34,9 @@ pub enum Action {
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(default)]
 pub struct Opts {
-    pub target: Target,
+    /// 고른 대상들(여러 개). `all` 이면 모두 맞아야, 아니면 하나라도 맞으면 들어간다.
+    pub targets: Vec<Target>,
+    pub all: bool,
     pub min_rating: u8,
     pub label: Label,
     /// 탈락(X)은 항상 빼기
@@ -58,7 +60,8 @@ pub struct Opts {
 impl Default for Opts {
     fn default() -> Self {
         Self {
-            target: Target::Picks,
+            targets: vec![Target::Picks],
+            all: false,
             min_rating: 3,
             label: Label::Red,
             skip_rejects: true,
@@ -94,17 +97,38 @@ pub fn matches(t: Target, o: &Opts, it: &MediaItem) -> bool {
     }
 }
 
-/// 대상 파일 번호(items 기준). `pool` 은 선택한 것/보이는 목록일 때 쓰는 후보, 순서는 촬영 순.
-pub fn pick(items: &[MediaItem], o: &Opts, t: Target, selected: &[usize], visible: &[usize]) -> Vec<usize> {
-    let pool: Vec<usize> = match t {
-        Target::Selected => selected.to_vec(),
-        Target::Visible => visible.to_vec(),
-        _ => (0..items.len()).collect(),
-    };
-    let mut v: Vec<usize> = pool.into_iter().filter(|&i| matches(t, o, &items[i]) && !(o.skip_rejects && items[i].marks.flag == Flag::Reject)).collect();
+fn in_target(items: &[MediaItem], o: &Opts, t: Target, i: usize, selected: &[usize], visible: &[usize]) -> bool {
+    match t {
+        Target::Selected => selected.contains(&i),
+        Target::Visible => visible.contains(&i),
+        _ => matches(t, o, &items[i]),
+    }
+}
+
+fn finish(items: &[MediaItem], o: &Opts, mut v: Vec<usize>) -> Vec<usize> {
+    v.retain(|&i| !(o.skip_rejects && items[i].marks.flag == Flag::Reject));
     v.sort_by_key(|&i| (items[i].captured, i));
     v.dedup();
     v
+}
+
+/// 대상 하나만 볼 때의 파일 번호(개수 안내용)
+pub fn pick(items: &[MediaItem], o: &Opts, t: Target, selected: &[usize], visible: &[usize]) -> Vec<usize> {
+    finish(items, o, (0..items.len()).filter(|&i| in_target(items, o, t, i, selected, visible)).collect())
+}
+
+/// 고른 대상들을 합친 파일 번호(촬영 순). 하나라도 맞으면(또는) / 모두 맞으면(그리고).
+pub fn pick_all(items: &[MediaItem], o: &Opts, selected: &[usize], visible: &[usize]) -> Vec<usize> {
+    if o.targets.is_empty() {
+        return vec![];
+    }
+    let v = (0..items.len())
+        .filter(|&i| {
+            let mut hits = o.targets.iter().map(|&t| in_target(items, o, t, i, selected, visible));
+            if o.all { hits.all(|h| h) } else { hits.any(|h| h) }
+        })
+        .collect();
+    finish(items, o, v)
 }
 
 /// 파일 하나의 대상 폴더(내보낼 폴더 + 하위 폴더 규칙)
@@ -182,6 +206,14 @@ mod tests {
         assert_eq!(pick(&items, &Opts { label: Label::Green, ..o.clone() }, Target::Label, &[], &[]), vec![3]);
         // 선택한 것: 촬영 순으로 정렬
         assert_eq!(pick(&items, &o, Target::Selected, &[3, 0, 1], &[]), vec![1, 0, 3]);
+        // 여러 개: 채택 또는 구간 → B, A / 채택 그리고 별점 3+ → B / 아무것도 안 고르면 없음
+        let multi = Opts { targets: vec![Target::Picks, Target::Ranges], ..o.clone() };
+        assert_eq!(pick_all(&items, &multi, &[], &[]), vec![1, 0]);
+        let and = Opts { targets: vec![Target::Picks, Target::Rating], all: true, ..o.clone() };
+        assert_eq!(pick_all(&items, &and, &[], &[]), vec![1]);
+        let and2 = Opts { targets: vec![Target::Picks, Target::Ranges], all: true, ..o.clone() };
+        assert!(pick_all(&items, &and2, &[], &[]).is_empty());
+        assert!(pick_all(&items, &Opts { targets: vec![], ..o.clone() }, &[], &[]).is_empty());
 
         let o = Opts {
             action: Action::Copy,

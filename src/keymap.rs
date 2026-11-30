@@ -16,6 +16,7 @@ pub enum Group {
 }
 
 impl Group {
+    /// 어두운 키보드 그림 위에서 쓰는 색
     pub fn color(self) -> Color32 {
         match self {
             Group::Pick => Color32::from_rgb(60, 196, 140),
@@ -23,6 +24,16 @@ impl Group {
             Group::Range => crate::theme::BRAND,
             Group::Play => Color32::from_rgb(242, 166, 90),
             Group::View => Color32::from_rgb(166, 167, 181),
+        }
+    }
+    /// 창 배경(다크·라이트) 위 글씨 색
+    pub fn text_color(self) -> Color32 {
+        match self {
+            Group::Pick => crate::theme::green(),
+            Group::Nav => crate::theme::sky(),
+            Group::Range => crate::theme::brand(),
+            Group::Play => crate::theme::orange(),
+            Group::View => crate::theme::text2(),
         }
     }
     pub fn name(self) -> &'static str {
@@ -145,8 +156,11 @@ pub fn keyboard(ui: &mut egui::Ui) {
     let mouse_w = 170.0;
     let hand_h = 124.0;
     let size = Vec2::new(kb_w + mouse_w, 5.0 * (u + gap) + hand_h);
+    ui.add_space(6.0);
     let (rect, _) = ui.allocate_exact_size(size, Sense::hover());
-    let p = ui.painter_at(rect);
+    let p = ui.painter_at(rect.expand(6.0));
+    // 키보드 그림은 다크·라이트 모두 어두운 판 위에 그린다(키 색 대비 유지)
+    p.rect_filled(rect.expand(6.0), CornerRadius::same(14), Color32::from_rgb(0x16, 0x16, 0x1C));
     let pointer = ui.ctx().pointer_hover_pos();
     let mut hover: Option<String> = None;
     let mut centers: std::collections::HashMap<&str, Pos2> = Default::default();
@@ -240,7 +254,7 @@ pub fn legend(ui: &mut egui::Ui) {
         }
         ui.separator();
         for g in [Group::Pick, Group::Nav, Group::Range, Group::Play, Group::View] {
-            ui.label(egui::RichText::new(format!("■ {}", g.name())).size(12.0).color(g.color()));
+            ui.label(egui::RichText::new(format!("■ {}", g.name())).size(12.0).color(g.text_color()));
         }
     });
 }

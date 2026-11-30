@@ -42,6 +42,8 @@ pub struct Config {
     pub import_dest: Option<PathBuf>,
     pub import_backup: Option<PathBuf>,
     pub import_rule: String,
+    /// 화면 모드: dark / light / system
+    pub theme: String,
     /// 내보내기 창 설정
     pub export: crate::export::Opts,
 }
@@ -75,6 +77,7 @@ impl Default for Config {
             import_backup: None,
             import_rule: "{년}-{월}-{일}".into(),
             export: Default::default(),
+            theme: "dark".into(),
         }
     }
 }
